@@ -1,0 +1,19 @@
+ = analyze_candles(symbol, m1_candles, m5_candles, market=market, timeout=timeout)
+    if snapshot_id(bundle) != input_snapshot:
+        raise AnalysisContractError('ANALYSIS_CONTRACT_INVALID')
+    return project_analysis(result, symbol=symbol, market=market,
+                            expected_snapshot=validated_snapshot,
+                            require_live_committee=True)
+
+
+def analyze_gateway_snapshot(symbol='EURUSD', *, market='binary', collection_timeout=180, analysis_timeout=120):
+    """Collect closed bars through the existing public read-only gateway, then analyze.
+
+    Gateway and engine validate independently. The consumer still cannot treat
+    this as proof of account connection, final timing, or signal authorization.
+    """
+    from public_gateway_candles import get_closed_candles
+    m1 = get_closed_candles(symbol, 60, 1000, timeout=collection_timeout)
+    m5 = get_closed_candles(symbol, 300, 202, timeout=collection_timeout)
+    return analyze_validated_candles(symbol, m1['candles'], m5['candles'],
+                                     market=market, timeout=analysis_timeout)
