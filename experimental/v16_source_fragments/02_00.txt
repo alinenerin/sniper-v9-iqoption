@@ -1,0 +1,105 @@
+"""Validated, read-only V16 analysis projection for already-collected candles.
+
+No fetching, network, trade execution or publication. The adapter attempts a
+snapshot-bound Darts artifact in its network-denied worker and runs V16 there.
+This wrapper does not certify candle provenance or make an actionable signal.
+"""
+from __future__ import annotations
+
+import math
+import re
+import time
+from market_data_contract import snapshot_id
+from scripts.v16_candle_adapter import ScanInputError, _validate, analyze_candles
+
+
+class AnalysisContractError(RuntimeError):
+    """Response did not satisfy the diagnostic-only output contract."""
+
+
+def _require(condition):
+    if not condition:
+        raise AnalysisContractError('ANALYSIS_CONTRACT_INVALID')
+
+
+def _safe_reason(value):
+    # Never expose library exception messages, paths or upstream material.
+    if isinstance(value, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,95}', value):
+        return value
+    return None
+
+
+def project_analysis(result, *, symbol, market, expected_snapshot=None, require_live_committee=False):
+    """Return only vetted diagnostics, not scores, directions, or raw data.
+
+    A successful wrapper response is not itself proof the engine ran: blocked
+    analyses are reported separately. Component success requires same-snapshot
+    specialist evidence and, for SMC/VSA, actual inclusion in score fusion.
+    """
+    _require(type(result) is dict and result.get('mode') == 'analysis_only')
+    _require(result.get('origin_verified') is False and result.get('final_refresh_supplied') is False)
+    _require(result.get('signal_actionable') is False and result.get('execution_allowed') is False)
+    _require(result.get('signals') == [] and type(result.get('signals')) is list)
+    a = result.get('analysis')
+    _require(type(a) is dict and a.get('market') == market and a.get('symbol') == symbol)
+    _require(a.get('read_only') is True and a.get('execution_allowed') is False and a.get('executor_enabled') is False)
+    status = a.get('status')
+    _require(status in ('inference_ok', 'blocked'))
+    base = {'status': 'analysis_blocked' if status == 'blocked' else 'analysis_partial',
+            'symbol': symbol, 'market': market, 'analysis_performed': status == 'inference_ok',
+            'origin_verified': False, 'final_refresh_supplied': False,
+            'signal_actionable': False, 'execution_allowed': False, 'signals': []}
+    if status == 'blocked':
+        base['reason'] = _safe_reason(a.get('reason')) or 'ANALYSIS_BLOCKED'
+        return base
+    _require(a.get('approved') is False)
+    _require(type(a.get('vetoes')) is list and len(a['vetoes']) > 0)
+    components = a.get('components')
+    committee = a.get('specialist_committee')
+    fusion = a.get('score_fusion')
+    _require(type(components) is dict and type(committee) is dict and type(fusion) is dict)
+    _require(committee.get('symbol') == symbol and committee.get('timeframe') == 'M1+M5')
+    snapshot = committee.get('snapshot_id')
+    _require(type(snapshot) is str and re.fullmatch(r'[0-9a-f]{24,64}', snapshot) is not None)
+    if expected_snapshot is not None:
+        _require(type(expected_snapshot) is str and snapshot == expected_snapshot)
+    # Native inference is diagnostic, distinct from evidence clearance and
+    # score-fusion participation. In particular a normal inference under an
+    # unknown cooldown must remain blocked in the component and the decision.
+    diagnostic = result.get('darts_producer_diagnostic')
+    if (type(diagnostic) is dict and diagnostic.get('snapshot_id') == snapshot
+            and diagnostic.get('status') in ('blocked', 'inference_ok', 'error', 'insufficient-data')
+            and type(diagnostic.get('native_inference_completed')) is bool
+            and (not diagnostic['native_inference_completed'] or diagnostic['status'] in ('blocked', 'inference_ok'))):
+        base['darts_producer_diagnostic'] = {'status': diagnostic['status'],
+            'native_inference_completed': diagnostic['native_inference_completed']}
+        for field, allowed in {
+            'inference_diagnostic': {'SCAN_FAILED', 'INVALID_SCORE_TYPE', 'INVALID_SCORE_VALUE', 'INVALID_SCAN_FIELDS'},
+            'inference_failure_category': {'MEMORY', 'IMPORT', 'OS', 'DATA_OR_VALUE', 'OTHER'},
+        }.items():
+            value = diagnostic.get(field)
+            if type(value) is str and value in allowed:
+                base['darts_producer_diagnostic'][field] = value
+    reports = committee.get('reports')
+    _require(type(reports) is dict)
+    # The production wrapper requires the explicit live specialist contract.
+    # Direct projection remains compatible with legacy diagnostic fixtures.
+    live_committee = committee.get('contract_version') == '1.0'
+    _require(not require_live_committee or live_committee)
+    _require(not live_committee or (
+        committee.get('status') == 'inference_ok'
+        and committee.get('mode') == 'shadow_read_only'
+        and committee.get('read_only') is True
+        and committee.get('execution_allowed') is False
+        and committee.get('decision_impact') == 'consultative_only'
+    ))
+    expected_roles = {
+        'smc': ('structure_liquidity', 'fused'),
+        'vsa': ('volume_pressure', 'fused'),
+        'darts': ('anomaly_detection', 'safety'),
+        'timesfm': ('forecast', 'fused'),
+        'xgboost': ('probability', 'fused'),
+        'finbert': ('news_sentiment', 'advisory'),
+    }
+    summary = {}
+    for name in ('smc', 'vsa', 'darts', 
