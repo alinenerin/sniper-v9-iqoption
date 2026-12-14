@@ -1,6 +1,6 @@
 # V16 Kaggle: experimental offline components
 
-The four source files are currently stored as checked-in fragments. Reconstruct them from the repository root with `python scripts/restore_v16_experimental_sources.py`. The script verifies each expected SHA-256 before writing; it replaces `market_data_contract.py` and creates three files under `scripts/`.
+The four experimental source files are present in full on this branch. The checked-in fragments and restoration script remain as a backup; the script verifies SHA-256 before writing. The M1 collection buffer requests 1,001 candles to allow 1,000 closed candles when the latest one is open.
 
 Run the synthetic tests with `python -m unittest tests.test_v16_kaggle_producer tests.test_v16_kaggle_transport tests.test_v16_kaggle_receiver`.
 
