@@ -1,0 +1,73 @@
+              expected_key_id: str, expected_issuer: str,
+                          expected_audience: str, ledger: SQLiteNonceLedger,
+                          method: str = "POST", path: str = PATH,
+                          now: float | None = None) -> dict[str, Any]:
+    """Verify an already TLS-terminated request; caller must enforce HTTPS.
+
+    The function intentionally does not act as an HTTP server or install a
+    public endpoint. Header values and body are strictly bounded and sanitized.
+    """
+    secret = _key_bytes(key)
+    kid = _key_id(expected_key_id)
+    issuer_expected = _identity(expected_issuer, field="ISSUER")
+    audience_expected = _identity(expected_audience, field="AUDIENCE")
+    observed = time.time() if now is None else _timestamp(now)
+    if method != "POST" or path != PATH:
+        _reject("METHOD_OR_PATH_REJECTED")
+    if type(body) is not bytes or not body or len(body) > MAX_BODY_BYTES:
+        _reject("BODY_SIZE_INVALID")
+    if type(headers) is not dict:
+        _reject("HEADERS_INVALID")
+    # Adapters must additionally reject repeated identical names before dict creation.
+    if any(type(k) is not str for k in headers):
+        _reject("HEADERS_INVALID")
+    normalized_headers = {k.lower(): v for k, v in headers.items()}
+    if len(normalized_headers) != len(headers):
+        _reject("HEADERS_DUPLICATED")
+    if (normalized_headers.get("content-type") != CONTENT_TYPE
+            or normalized_headers.get("x-v16-key-id") != kid):
+        _reject("AUTH_HEADERS_INVALID")
+    signature = normalized_headers.get("x-v16-signature")
+    if type(signature) is not str or not _SIG.fullmatch(signature):
+        _reject("SIGNATURE_INVALID")
+    # Authenticate the exact bytes before parsing any untrusted JSON.
+    expected_sig = hmac.new(secret, _message(kid, body), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected_sig):
+        _reject("SIGNATURE_MISMATCH")
+    envelope = _parse_json_strict(body)
+    required = {"version", "issuer", "audience", "issued_at", "expires_at",
+                "nonce", "snapshot_id", "provenance", "snapshot"}
+    if set(envelope) != required or type(envelope.get("version")) is not int or envelope["version"] != VERSION:
+        _reject("ENVELOPE_SCHEMA_INVALID")
+    issuer = _identity(envelope.get("issuer"), field="ISSUER")
+    audience = _identity(envelope.get("audience"), field="AUDIENCE")
+    if issuer != issuer_expected or audience != audience_expected:
+        _reject("IDENTITY_MISMATCH")
+    issued = _timestamp(envelope.get("issued_at"))
+    expires = _timestamp(envelope.get("expires_at"))
+    if (issued > observed + MAX_CLOCK_SKEW_SECONDS
+            or observed - issued > MAX_CLOCK_SKEW_SECONDS
+            or expires < observed or expires <= issued
+            or expires - issued > MAX_TTL_SECONDS):
+        _reject("REQUEST_EXPIRED_OR_NOT_FRESH")
+    nonce = envelope.get("nonce")
+    if type(nonce) is not str or not _NONCE.fullmatch(nonce):
+        _reject("NONCE_INVALID")
+    provenance = envelope.get("provenance")
+    if (type(provenance) is not dict or set(provenance) != {
+            "source", "source_contract", "read_only", "execution_allowed"}
+            or provenance.get("source") != issuer
+            or provenance.get("source_contract") != "readonly_gateway_snapshot_batch"
+            or provenance.get("read_only") is not True
+            or provenance.get("execution_allowed") is not False):
+        _reject("PROVENANCE_INVALID")
+    sid = _snapshot_contract(envelope.get("snapshot"), now=observed)
+    if type(envelope.get("snapshot_id")) is not str or not hmac.compare_digest(sid, envelope["snapshot_id"]):
+        _reject("SNAPSHOT_ID_MISMATCH")
+    if type(ledger) is not SQLiteNonceLedger:
+        _reject("REPLAY_LEDGER_REQUIRED")
+    # Claim only after authenticity, freshness and full payload checks pass.
+    ledger.claim(issuer, audience, nonce, now=observed)
+    return {"ok": True, "issuer": issuer, "audience": audience,
+            "snapshot_id": sid, "snapshot": envelope["snapshot"],
+            "read_only": True, "execution_allowed": False}
