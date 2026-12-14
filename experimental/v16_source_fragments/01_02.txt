@@ -1,0 +1,97 @@
+l(22, 2, ctypes.byref(program), 0, 0) != 0:
+        raise RuntimeError('NETWORK_DENIAL_FAILED')
+
+
+def _worker():
+    import resource
+    # Keep protocol stdout distinct from incidental library prints.
+    output = os.dup(1)
+    null = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(null, 1)
+    os.dup2(null, 2)
+    os.close(null)
+    resource.setrlimit(resource.RLIMIT_CPU, (90, 90))
+    resource.setrlimit(resource.RLIMIT_AS, (2 * 1024**3, 2 * 1024**3))
+    _deny_network()
+    data = json.loads(sys.stdin.buffer.read(MAX_BYTES + 1))
+    observed = time.time()
+    m1, m5 = _validate(data['symbol'], data['market'], data['m1'], data['m5'], observed)
+    sys.path.insert(0, str(ROOT))
+    from datetime import datetime, timezone
+    from core.sentiment_analysis import SentimentAnalysis
+    # This analyst otherwise makes an HTTP request. Missing news is explicit.
+    SentimentAnalysis.get_sentiment = staticmethod(lambda symbol='EURUSD':
+        (None, {'status': 'blocked', 'reason': 'NEWS_NOT_COLLECTED'}))
+    # Produce Darts from these exact validated rows inside the same private,
+    # network-denied worker. A missing/broken producer leaves no artifact and
+    # the existing SharedAI consumer's required-evidence veto remains active.
+    # The bridge preserves the separate unknown-cooldown veto even for a
+    # normal current native inference; it cannot authorize an entry.
+    darts_diagnostic = None
+    darts_stage = 'IMPORT'
+    try:
+        from scripts.v16_darts_snapshot_bridge import build_bundle_evidence
+        from core.integrations.darts_readonly_cooldown import ReadonlyCooldown
+        darts_stage = 'STATE'
+        # A private local journal is shared by cooperating read-only workers.
+        # It tracks only observations actually inferred, never snapshot replay.
+        state = ReadonlyCooldown(Path.home() / '.v16-darts-readonly')
+        darts_stage = 'BUILD'
+        darts_artifact = build_bundle_evidence(data['symbol'], data['market'], m1, m5,
+                                               readonly_cooldown=state)
+        darts_stage = 'SERIALIZE'
+        darts_payload = json.dumps(darts_artifact, allow_nan=False, separators=(',', ':'))
+        darts_stage = 'PUBLISH_LOCAL'
+        os.mkdir('reports', 0o700)
+        fd = os.open('reports/darts_inference.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as report:
+            report.write(darts_payload)
+        darts_stage = 'PROJECT'
+        item = darts_artifact['components'][data['symbol']]
+        current = item.get('current_scan', item.get('scan', {}))
+        training = item.get('training', {})
+        darts_diagnostic = {'snapshot_id': darts_artifact['snapshot_id'],
+                            'status': item['status'],
+                            'native_inference_completed': (
+                                training.get('status') == 'TRAINED' and training.get('darts') == 'trained'
+                                and current.get('native_detector_inference') == 'completed'
+                                and current.get('inference_engine') == 'darts_native_and_statistical')}
+        # Only fixed producer diagnostics may cross this boundary.
+        for field, allowed in {
+            'training_diagnostic': {'DARTS_DEPENDENCY_UNAVAILABLE', 'INVALID_OHLC_RANGE',
+                'INVALID_OHLC', 'INVALID_VOLUME', 'MISSING_VOLUME',
+                'NON_CAUSAL_OR_GAPPED_TIMESTAMPS', 'INVALID_FEATURES',
+                'NATIVE_TRAINING_NOT_COMPLETED', 'TRAINING_FAILED_OR_INVALID'},
+            'training_failure_category': {'MEMORY', 'IMPORT', 'OS', 'DATA_OR_VALUE', 'OTHER'},
+            'inference_failure_category': {'MEMORY', 'IMPORT', 'OS', 'DATA_OR_VALUE', 'OTHER'},
+            'inference_diagnostic': {'SCAN_FAILED', 'INVALID_SCORE_TYPE',
+                                     'INVALID_SCORE_VALUE', 'INVALID_SCAN_FIELDS'},
+        }.items():
+            value = item.get(field)
+            if type(value) is str and value in allowed:
+                darts_diagnostic[field] = value
+    except Exception as exc:
+        # Classify without forwarding exception strings, paths, or data. This
+        # diagnostic never substitutes for the absent evidence or lifts vetoes.
+        category = ('MEMORY' if isinstance(exc, MemoryError) else
+                    'IMPORT' if isinstance(exc, ImportError) else
+                    'OS' if isinstance(exc, OSError) else
+                    'DATA_OR_VALUE' if isinstance(exc, (ValueError, TypeError)) else 'OTHER')
+        darts_diagnostic = {'status': 'error', 'native_inference_completed': False,
+                            'failure_stage': darts_stage, 'failure_category': category}
+        # No exception text or stale report; absent/partial evidence fails shut.
+        try:
+            os.unlink('reports/darts_inference.json')
+        except OSError:
+            pass
+    # Model producers run only on this validated bundle in private offline
+    # children; absent weights/dependencies or news remain explicit blocks.
+    model_diagnostics = None
+    try:
+        from scripts.v16_model_snapshot_bridge import produce_bundle_artifacts
+        model_diagnostics = produce_bundle_artifacts(data['symbol'], data['market'], m1, m5)
+    except Exception:
+        # An incomplete producer must not leave a partially trusted artifact.
+        for name in ('timesfm_inference.json', 'xgboost_inference.json', 'finbert_inference.json'):
+            try:
+                os.unlink('reports
