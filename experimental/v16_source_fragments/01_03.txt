@@ -1,0 +1,24 @@
+/' + name)
+            except OSError:
+                pass
+    from scripts.generate_scan_report import _analyse
+    analysis = _analyse(data['market'], data['symbol'], m1,
+                        datetime.fromtimestamp(time.time(), timezone.utc), m5_candles=m5)
+    # Do not override engine vetoes or synthesize model/timing evidence.
+    result = {'mode': 'analysis_only', 'origin_verified': False,
+              'final_refresh_supplied': False, 'signal_actionable': False,
+              'execution_allowed': False, 'signals': [], 'analysis': analysis,
+              'darts_producer_diagnostic': darts_diagnostic,
+              'model_producer_diagnostics': model_diagnostics}
+    encoded = json.dumps(result, allow_nan=False, default=str, separators=(',', ':')).encode()
+    if len(encoded) > MAX_BYTES:
+        raise RuntimeError('OUTPUT_TOO_LARGE')
+    with os.fdopen(output, 'wb') as out:
+        out.write(encoded)
+
+
+if __name__ == '__main__' and sys.argv[1:] == ['--worker']:
+    try:
+        _worker()
+    except Exception:
+        sys.exit(1)
