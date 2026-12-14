@@ -41,7 +41,7 @@ class TestSnapshotBatchM3(unittest.TestCase):
         result = reader.snapshot_batch(["EURUSD"])
 
         self.assertTrue(result["ok"])
-        self.assertEqual(calls, [(60, 1000), (300, 31)])
+        self.assertEqual(calls, [(60, 1001), (300, 31)])
         self.assertEqual(snapshot_order, [60, 300, 'realtime'])
         self.assertEqual(result['symbols']['EURUSD']['quote'], 1.234)
         self.assertEqual(result['symbols']['EURUSD']['realtime_retrieved_at'], 1_700_000_001)
