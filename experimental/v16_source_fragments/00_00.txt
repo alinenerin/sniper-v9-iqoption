@@ -1,0 +1,129 @@
+"""Read-only market-data contract shared by Gateway and data-only tests."""
+from __future__ import annotations
+import math, time
+from dataclasses import dataclass, asdict
+from typing import Any
+
+MINIMUMS = {60: 120, 300: 30}
+TIMEFRAME_NAMES = {60: "M1", 300: "M5"}
+
+
+def canonical_symbol(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip().upper().replace("/", "").replace("_OTC", "-OTC")
+
+
+def aggregate_m1_to_m3(rows: Any, *, now: float | None = None,
+                       required: int = 120) -> list[dict[str, Any]]:
+    """Aggregate complete, aligned provider M1 candles into M3 bars.
+
+    No price is interpolated: a bar is emitted only when its three expected
+    one-minute candles are present and its 3-minute interval has closed.
+    """
+    observed = time.time() if now is None else float(now)
+    groups: dict[int, list[dict[str, Any]]] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            stamp = float(row.get("timestamp"))
+            if stamp > 10_000_000_000:
+                stamp /= 1000.0
+            if not math.isfinite(stamp) or stamp <= 0:
+                continue
+            bucket = int(stamp // 180) * 180
+            if bucket + 180 > observed:
+                continue
+            groups.setdefault(bucket, []).append(row)
+        except (TypeError, ValueError, OverflowError):
+            continue
+
+    aggregated: list[dict[str, Any]] = []
+    for bucket, items in sorted(groups.items()):
+        items.sort(key=lambda x: float(x["timestamp"]) / (1000.0 if float(x["timestamp"]) > 10_000_000_000 else 1.0))
+        normalized_stamps = []
+        for item in items:
+            stamp = float(item["timestamp"])
+            normalized_stamps.append(stamp / 1000.0 if stamp > 10_000_000_000 else stamp)
+        expected = [bucket, bucket + 60, bucket + 120]
+        if len(items) != 3 or any(abs(a - b) > 2 for a, b in zip(normalized_stamps, expected)):
+            continue
+        try:
+            # Reject booleans and malformed numeric values instead of silently
+            # coercing them into prices or volume.
+            numeric_fields = ("open", "high", "low", "close")
+            if any(isinstance(x.get(field), bool) for x in items for field in numeric_fields):
+                continue
+            if any(isinstance(x.get("volume"), bool) for x in items):
+                continue
+            opens = [float(x["open"]) for x in items]
+            highs = [float(x["high"]) for x in items]
+            lows = [float(x["low"]) for x in items]
+            closes = [float(x["close"]) for x in items]
+            volumes = [float(x.get("volume") or 0) for x in items]
+        except (TypeError, ValueError, OverflowError):
+            continue
+        values = opens + highs + lows + closes + volumes
+        if not all(math.isfinite(v) for v in values):
+            continue
+        if any(min(o, h, l, c) <= 0 or h < max(o, c, l) or l > min(o, c, h)
+               or volume < 0
+               for o, h, l, c, volume in zip(opens, highs, lows, closes, volumes)):
+            continue
+        aggregated.append({
+            "symbol": items[0].get("symbol"), "timeframe": "M3",
+            "timestamp": float(bucket), "open": opens[0],
+            "high": max(highs), "low": min(lows), "close": closes[-1],
+            "volume": sum(volumes),
+        })
+    return aggregated[-max(1, int(required)):]
+
+
+class CandleContractError(ValueError):
+    """Strict candle-contract failure used by provider-neutral consumers."""
+
+
+def normalize_and_validate(rows: Any, symbol: str, interval_seconds: int) -> list[dict[str, Any]]:
+    """Normalize valid provider candles without repairing or reordering them."""
+    try:
+        if isinstance(interval_seconds, bool):
+            raise ValueError("boolean interval")
+        parsed_interval = float(interval_seconds)
+        if (not math.isfinite(parsed_interval)
+                or not parsed_interval.is_integer()
+                or parsed_interval <= 0):
+            raise ValueError("invalid interval")
+        interval_seconds = int(parsed_interval)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CandleContractError(
+            f"INVALID_INTERVAL:{symbol}:{interval_seconds}"
+        ) from exc
+    if not isinstance(rows, list):
+        raise CandleContractError(f"CANDLES_NOT_LIST:{symbol}:{interval_seconds}")
+    out: list[dict[str, Any]] = []
+    seen: set[float] = set()
+    previous: float | None = None
+
+    def number(raw: dict[str, Any], name: str, index: int, *aliases: str) -> float:
+        value = raw.get(name)
+        if value is None:
+            for alias in aliases:
+                value = raw.get(alias)
+                if value is not None:
+                    break
+        if value is None or isinstance(value, bool):
+            raise CandleContractError(f"MISSING_{name}:{symbol}:{index}")
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise CandleContractError(f"INVALID_{name}:{symbol}:{index}") from exc
+        if not math.isfinite(parsed):
+            raise CandleContractError(f"NONFINITE_{name}:{symbol}:{index}")
+        return parsed
+
+    for index, raw in enumerate(rows):
+        if not isinstance(raw, dict):
+            raise CandleContractError(f"CANDLE_NOT_OBJECT:{symbol}:{index}")
+
+        raw_symbol 
