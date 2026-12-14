@@ -1,0 +1,127 @@
+_m5_closed=30)
+        if freshness.get("ok") is not True:
+            _reject("SNAPSHOT_STALE_OR_INCOMPLETE")
+        # Normalize each timeframe through the existing strict OHLCV contract,
+        # and reject absent/short arrays instead of treating metadata as proof.
+        symbols = snapshot.get("symbols")
+        for symbol, pair in symbols.items():
+            for field, interval, minimum in (("m1", 60, 120), ("m5", 300, 30)):
+                block = pair[field]
+                rows = block.get("candles")
+                if type(rows) is not list or len(rows) < minimum or len(rows) > 3000:
+                    _reject("SNAPSHOT_CANDLE_COUNT_INVALID")
+                # Exact `candles` shape expected by V16; enforce finite OHLCV,
+                # timestamps and sequence rather than trusting source labels.
+                from market_data_contract import normalize_and_validate
+                normalized = normalize_and_validate(rows, symbol, interval)
+                if len(normalized) != len(rows):
+                    _reject("SNAPSHOT_CANDLE_COUNT_INVALID")
+                prior = None
+                for candle in normalized:
+                    stamp = candle["timestamp"]
+                    if stamp % interval or stamp + interval > now:
+                        _reject("SNAPSHOT_CANDLE_NOT_CLOSED")
+                    if prior is not None and stamp - prior != interval:
+                        _reject("SNAPSHOT_CANDLE_GAP")
+                    prior = stamp
+        return contract_snapshot_id(snapshot)
+    except TransportRejected:
+        raise
+    except Exception:
+        _reject("SNAPSHOT_CONTRACT_INVALID")
+
+
+def _message(key_id: str, body: bytes) -> bytes:
+    return DOMAIN + b"POST\n" + PATH.encode("ascii") + b"\n" + key_id.encode("ascii") + b"\n" + body
+
+
+def build_signed_request(snapshot: dict[str, Any], *, key: bytes, key_id: str,
+                         issuer: str, audience: str, now: float | None = None,
+                         ttl_seconds: int = MAX_TTL_SECONDS,
+                         nonce: str | None = None) -> tuple[bytes, dict[str, str]]:
+    """Serialize a validated snapshot with a fully authenticated envelope.
+
+    Intended for deterministic offline tests and a future source adapter. `key`
+    is supplied by the caller; this function never reads environment variables.
+    """
+    secret = _key_bytes(key)
+    kid = _key_id(key_id)
+    issuer = _identity(issuer, field="ISSUER")
+    audience = _identity(audience, field="AUDIENCE")
+    issued = time.time() if now is None else _timestamp(now)
+    if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= MAX_TTL_SECONDS:
+        _reject("TTL_INVALID")
+    # Snapshot timestamps are evaluated against caller's time for deterministic
+    # tests; no source-provided clock is accepted as local time.
+    sid = _snapshot_contract(snapshot, now=issued)
+    token = secrets.token_urlsafe(24) if nonce is None else nonce
+    if type(token) is not str or not _NONCE.fullmatch(token):
+        _reject("NONCE_INVALID")
+    envelope = {
+        "version": VERSION,
+        "issuer": issuer,
+        "audience": audience,
+        "issued_at": issued,
+        "expires_at": issued + ttl_seconds,
+        "nonce": token,
+        "snapshot_id": sid,
+        "provenance": {
+            "source": issuer,
+            "source_contract": "readonly_gateway_snapshot_batch",
+            "read_only": True,
+            "execution_allowed": False,
+        },
+        "snapshot": snapshot,
+    }
+    body = _canonical_json(envelope)
+    signature = hmac.new(secret, _message(kid, body), hashlib.sha256).hexdigest()
+    headers = {
+        "Content-Type": CONTENT_TYPE,
+        "X-V16-Key-Id": kid,
+        "X-V16-Signature": signature,
+    }
+    return body, headers
+
+
+def _validate_endpoint(endpoint: str) -> str:
+    if type(endpoint) is not str:
+        _reject("ENDPOINT_INVALID")
+    try:
+        parts = urlsplit(endpoint)
+        valid = (parts.scheme == "https" and bool(parts.hostname)
+                 and parts.username is None and parts.password is None
+                 and parts.path == PATH and not parts.query and not parts.fragment)
+        # Reject control chars, embedded credentials, and alternate route shapes.
+        if not valid or any(ord(ch) < 0x21 for ch in endpoint):
+            _reject("ENDPOINT_MUST_BE_HTTPS_FIXED_PATH")
+        _ = parts.port  # validate malformed/out-of-range ports
+    except (ValueError, TypeError):
+        _reject("ENDPOINT_INVALID")
+    return endpoint
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _tls_context() -> ssl.SSLContext:
+    # Do not inherit SSLKEYLOGFILE; use explicit system roots and hostname checks.
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+        if (context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname
+                or context.keylog_filename is not None):
+            _reject("TLS_CONFIGURATION_UNSAFE")
+        return context
+    except TransportRejected:
+        raise
+    except Exception:
+        _reject("TLS_CONFIGURATION_UNAVAILABLE")
+
+
+def post_signed_snapshot(endpoint: str, snapshot: dict[str, Any], *, key: bytes,
+                         key_id: str, issuer: str, audience: str,
+                         trusted_endpoint: str | None = None,
+                         timeout_seconds: float = 10.0,
+                   
