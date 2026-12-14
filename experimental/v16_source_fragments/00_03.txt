@@ -1,0 +1,119 @@
+   if m5_spread > float(max_m5_skew_seconds):
+        errors.append(f"M5_SNAPSHOT_SKEW:{round(m5_spread, 1)}s")
+    return {"ok": not errors, "errors": errors, "m1_spread_seconds": m1_spread,
+            "m5_spread_seconds": m5_spread, "symbols": details,
+            "read_only": True}
+
+
+@dataclass
+class CandleValidation:
+    status: str
+    reason: str | None
+    received: int
+    valid: int
+    duplicate_count: int
+    invalid_count: int
+    gaps: int
+    latest_timestamp: float | None
+    age_seconds: float | None
+    freshness_status: str
+    interval: int | None = None
+    timeframe: str | None = None
+
+    def to_dict(self):
+        return asdict(self)
+
+def _num(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+def validate_candles(rows: Any, interval: int, required: int, now: float | None = None, max_age: int = 900,
+                     symbol: str | None = None, market_type: str | None = None) -> CandleValidation:
+    now = time.time() if now is None else float(now)
+    rows = rows if isinstance(rows, list) else []
+    seen = set(); duplicate_count = 0; invalid_count = 0; valid_rows = []
+    for row in rows:
+        if not isinstance(row, dict): invalid_count += 1; continue
+        ts = row.get("timestamp")
+        if not _num(ts) or float(ts) > now + 60: invalid_count += 1; continue
+        if any(not _num(row.get(k)) for k in ("open", "high", "low", "close")):
+            invalid_count += 1; continue
+        key = float(ts)
+        if key in seen: duplicate_count += 1; continue
+        seen.add(key); valid_rows.append(row)
+    ordered = sorted(valid_rows, key=lambda x: float(x["timestamp"]))
+    gaps = 0
+    tolerance = max(2.0, interval * 0.25)
+    for a, b in zip(ordered, ordered[1:]):
+        delta = float(b["timestamp"]) - float(a["timestamp"])
+        if delta < interval - tolerance: gaps += 1
+        # Large gaps can be real provider gaps; count them but do not silently repair.
+        if delta > interval + tolerance: gaps += 1
+    latest = float(ordered[-1]["timestamp"]) if ordered else None
+    age = max(0.0, now - latest) if latest is not None else None
+    freshness = "PASS" if age is not None and age <= max_age else "STALE" if age is not None else "ERROR"
+    minimum = int(required or MINIMUMS.get(int(interval), 0))
+    reason = None
+    status = "PASS"
+    if len(ordered) < minimum: status, reason = "INSUFFICIENT_DATA", f"{len(ordered)}<{minimum}"
+    elif invalid_count or duplicate_count: status, reason = "INVALID", "invalid_or_duplicate_candles"
+    elif freshness != "PASS": status, reason = "STALE", "freshness_failed"
+    return CandleValidation(status, reason, len(rows), len(ordered), duplicate_count,
+                            invalid_count, gaps, latest, age, freshness,
+                            interval=int(interval), timeframe=TIMEFRAME_NAMES.get(int(interval)))
+
+
+def snapshot_id(payload: Any) -> str:
+    """Stable identifier binding every analysis artifact to one market snapshot."""
+    import hashlib, json
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+def validate_snapshot_envelope(payload: Any) -> dict[str, Any]:
+    """Validate batch identity and per-timeframe metadata without altering data.
+
+    This provider-neutral guard is intentionally side-effect free. Missing
+    optional metadata is tolerated; contradictory identity or coverage fails.
+    """
+    errors: list[str] = []
+    if not isinstance(payload, dict):
+        return {"ok": False, "errors": ["SNAPSHOT_NOT_OBJECT"], "read_only": True}
+
+    for flag in ("read_only", "execution_allowed", "executor_enabled"):
+        if payload.get(flag) is not None and not isinstance(payload[flag], bool):
+            errors.append(f"SNAPSHOT_INVALID_BOOLEAN_FLAG:{flag.upper()}")
+    if payload.get("read_only") is False or payload.get("execution_allowed") is True or payload.get("executor_enabled") is True:
+        errors.append("SNAPSHOT_READ_ONLY_GUARD_VIOLATION")
+
+    requested = payload.get("requested_symbols")
+    collected = payload.get("collected_symbols")
+    data = payload.get("symbols")
+    if not isinstance(requested, list) or not requested:
+        errors.append("REQUESTED_SYMBOLS_INVALID")
+        requested = []
+    if not isinstance(collected, list) or not collected:
+        errors.append("COLLECTED_SYMBOLS_INVALID")
+        collected = []
+    if not isinstance(data, dict):
+        errors.append("SNAPSHOT_SYMBOL_MAP_INVALID")
+        data = {}
+
+    canonical = canonical_symbol
+
+    requested_keys = [canonical(item) for item in requested]
+    collected_keys = [canonical(item) for item in collected]
+    if any(item is None for item in requested_keys):
+        errors.append("REQUESTED_SYMBOL_INVALID")
+    if any(item is None for item in collected_keys):
+        errors.append("COLLECTED_SYMBOL_INVALID")
+    if len(set(requested_keys)) != len(requested_keys):
+        errors.append("REQUESTED_SYMBOLS_DUPLICATED")
+    if len(set(collected_keys)) != len(collected_keys):
+        errors.append("COLLECTED_SYMBOLS_DUPLICATED")
+    if requested_keys != collected_keys:
+        errors.append("REQUESTED_COLLECTED_SYMBOLS_MISMATCH")
+
+    map_keys = [canonical(key) for key in data]
+    if any(item is None for item in map_keys):
+        errors.append("SNAPSHOT_MAP_SYMBOL_INVALID")
+    if len(set(map_keys)) != len(map_keys):
+        errors
