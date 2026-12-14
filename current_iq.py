@@ -923,7 +923,7 @@ class IQOptionReadonly:
         data, failures = {}, {}
         for symbol in requested:
             kind = 'OTC' if symbol.endswith('-OTC') else 'REAL'
-            m1 = self.candles(symbol, 60, 1000, kind, allow_cache=False)
+            m1 = self.candles(symbol, 60, 1001, kind, allow_cache=False)
             m1_rows = m1.get('candles', []) if isinstance(m1, dict) else []
             m3_rows = aggregate_m1_to_m3(m1_rows, required=120)
             m3_ok = m1.get('status') == 'OK' and len(m3_rows) >= 120
