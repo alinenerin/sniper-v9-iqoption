@@ -1,0 +1,109 @@
+ 1
+            previous = ts
+            o, h, l, c, v = (values[k] for k in ('open', 'high', 'low', 'close', 'volume'))
+            if min(o, h, l, c) <= 0 or v < 0 or l > min(o, c) or h < max(o, c):
+                raise ScanInputError(name + '_INVALID_OHLCV')
+            cleaned.append(values)
+        if now - (previous + interval) > max_age:
+            raise ScanInputError(name + '_STALE')
+        if recent_run < (500 if interval == 60 else 25):
+            raise ScanInputError(name + '_RECENT_CONTINUITY')
+        result.append(cleaned)
+    _cross_validate(*result)
+    return result
+
+
+def _worker_interpreter():
+    """Prefer the colocated isolated runtime that owns the real Darts install.
+
+    The worker is still network-denied and gets the same resource limits. If
+    that optional environment is absent, retain the invoking interpreter; its
+    missing Darts dependency is then reported as blocked by the producer.
+    """
+    isolated = ROOT.parent / 'darts-real-isolated' / 'venv' / 'bin' / 'python'
+    if isolated.is_file() and os.access(isolated, os.X_OK):
+        return str(isolated)
+    return sys.executable
+
+
+def _run_worker(command, payload, cwd, env, timeout):
+    # The worker can spawn model producers. Kill the entire isolated group on
+    # timeout, not only its parent, so a timed-out scan cannot leave a producer
+    # competing for memory/CPU with later scans. Network filters are unchanged.
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, cwd=cwd, env=env,
+                            start_new_session=True)
+    try:
+        stdout, _ = proc.communicate(payload, timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(command, proc.returncode, stdout)
+
+
+def analyze_candles(symbol, m1_candles, m5_candles, *, market='binary', timeout=60):
+    """Analyze already-collected closed raw rows; returns non-actionable diagnostics.
+
+    Each row must contain numeric timestamp (epoch seconds, candle OPEN time),
+    open/high/low/close/volume. M1 >=1000 with 500 recent consecutive;
+    M5 >=25 recent consecutive. Both must be fresh and cross-consistent.
+    Only the exact EURUSD regular weekly bar boundary is exempted from
+    older-history continuity, not from any Darts/entry gate downstream.
+    Raises ScanInputError for invalid input, RuntimeError for worker failures.
+    Does not verify the data's provider or perform final entry refresh.
+    """
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not 0 < timeout <= 120:
+        raise ScanInputError('INVALID_TIMEOUT')
+    m1, m5 = _validate(symbol, market, m1_candles, m5_candles, time.time())
+    payload = json.dumps({'symbol': symbol, 'market': market, 'm1': m1, 'm5': m5}, allow_nan=False).encode()
+    if len(payload) > MAX_BYTES:
+        raise ScanInputError('INPUT_TOO_LARGE')
+    # A clean cwd prevents accidental ingestion of unrelated old report files.
+    # It does not manufacture model artifacts for the snapshot.
+    env = {'PATH': os.defpath, 'PYTHONDONTWRITEBYTECODE': '1', 'SNIPER_MODE': 'true',
+           'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'}
+    try:
+        with tempfile.TemporaryDirectory(prefix='v16-analysis-') as cwd:
+            proc = _run_worker([_worker_interpreter(), '-I', '-B', str(Path(__file__).resolve()), '--worker'],
+                               payload, cwd, env, timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError('ANALYSIS_TIMEOUT') from exc
+    if proc.returncode != 0 or len(proc.stdout) > MAX_BYTES:
+        raise RuntimeError('ANALYSIS_WORKER_FAILED')
+    try:
+        result = json.loads(proc.stdout)
+    except (ValueError, UnicodeError) as exc:
+        raise RuntimeError('ANALYSIS_INVALID_RESPONSE') from exc
+    if not isinstance(result, dict) or not isinstance(result.get('analysis'), dict):
+        raise RuntimeError('ANALYSIS_INVALID_RESPONSE')
+    # Long-running inference must not return stale analysis inputs as fresh.
+    _validate(symbol, market, m1, m5, time.time())
+    return result
+
+
+def _deny_network():
+    """Deny sockets and io_uring in this worker, before importing analysis."""
+    import ctypes
+    import errno
+    import platform
+    if sys.platform != 'linux' or platform.machine() != 'x86_64':
+        raise RuntimeError('NETWORK_DENIAL_UNAVAILABLE')
+    class Filter(ctypes.Structure):
+        _fields_ = [('code', ctypes.c_ushort), ('jt', ctypes.c_ubyte),
+                    ('jf', ctypes.c_ubyte), ('k', ctypes.c_uint)]
+    class Program(ctypes.Structure):
+        _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.POINTER(Filter))]
+    ins = [Filter(0x20, 0, 0, 4), Filter(0x15, 1, 0, 0xc000003e),
+           Filter(0x06, 0, 0, 0x80000000), Filter(0x20, 0, 0, 0),
+           Filter(0x35, 0, 1, 0x40000000), Filter(0x06, 0, 0, 0x80000000)]
+    for nr in (41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 288, 299, 307, 425, 426, 427):
+        ins += [Filter(0x15, 0, 1, nr), Filter(0x06, 0, 0, 0x00050000 | errno.EPERM)]
+    ins.append(Filter(0x06, 0, 0, 0x7fff0000))
+    array = (Filter * len(ins))(*ins)
+    program = Program(len(ins), array)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.prct
