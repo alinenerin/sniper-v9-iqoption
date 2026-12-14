@@ -1,0 +1,120 @@
+= raw.get("symbol")
+        if raw_symbol is not None:
+            if canonical_symbol(symbol) is None or canonical_symbol(raw_symbol) != canonical_symbol(symbol):
+                raise CandleContractError(f"SYMBOL_MISMATCH:{symbol}:{index}")
+
+        raw_interval = raw.get("interval_seconds")
+        if raw_interval is not None:
+            try:
+                if isinstance(raw_interval, bool):
+                    raise ValueError("boolean interval")
+                parsed_raw_interval = float(raw_interval)
+                if (not math.isfinite(parsed_raw_interval)
+                        or not parsed_raw_interval.is_integer()
+                        or int(parsed_raw_interval) != interval_seconds):
+                    raise ValueError("interval mismatch")
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise CandleContractError(
+                    f"INTERVAL_MISMATCH:{symbol}:{index}"
+                ) from exc
+
+        raw_timeframe = raw.get("timeframe")
+        if raw_timeframe is not None:
+            timeframe_aliases = {
+                60: {"M1", "1M", "1MIN", "1MINUTE", "60", "60S"},
+                180: {"M3", "3M", "3MIN", "3MINUTE", "180", "180S"},
+                300: {"M5", "5M", "5MIN", "5MINUTE", "300", "300S"},
+            }
+            if isinstance(raw_timeframe, bool):
+                raise CandleContractError(f"TIMEFRAME_MISMATCH:{symbol}:{index}")
+            if isinstance(raw_timeframe, (int, float)):
+                try:
+                    timeframe_value = float(raw_timeframe)
+                except (TypeError, ValueError, OverflowError):
+                    timeframe_value = math.nan
+                timeframe_matches = (
+                    math.isfinite(timeframe_value)
+                    and timeframe_value == interval_seconds
+                )
+            else:
+                timeframe_value = str(raw_timeframe).strip().upper().replace(" ", "")
+                timeframe_matches = timeframe_value in timeframe_aliases.get(
+                    interval_seconds, {f"M{interval_seconds // 60}"}
+                )
+            if not timeframe_matches:
+                raise CandleContractError(f"TIMEFRAME_MISMATCH:{symbol}:{index}")
+
+        timestamp = number(raw, "timestamp", index, "from", "time")
+        if timestamp > 10_000_000_000:
+            timestamp /= 1000.0
+        if timestamp <= 0:
+            raise CandleContractError(f"INVALID_TIMESTAMP:{symbol}:{index}")
+        opened = number(raw, "open", index)
+        high = number(raw, "high", index, "max")
+        low = number(raw, "low", index, "min")
+        close = number(raw, "close", index)
+        if min(opened, high, low, close) <= 0:
+            raise CandleContractError(f"NONPOSITIVE_OHLC:{symbol}:{index}")
+        if high < max(opened, close, low) or low > min(opened, close, high):
+            raise CandleContractError(f"INVALID_OHLC:{symbol}:{index}")
+        key = round(timestamp, 6)
+        if key in seen:
+            raise CandleContractError(f"DUPLICATE_TIMESTAMP:{symbol}:{index}")
+        if previous is not None and timestamp <= previous:
+            raise CandleContractError(f"NOT_CHRONOLOGICAL:{symbol}:{index}")
+        seen.add(key)
+        previous = timestamp
+        volume_raw = raw.get("volume", 0)
+        if volume_raw is None:
+            volume_raw = 0
+        if isinstance(volume_raw, bool):
+            raise CandleContractError(f"INVALID_volume:{symbol}:{index}")
+        try:
+            volume = float(volume_raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise CandleContractError(f"INVALID_volume:{symbol}:{index}") from exc
+        if not math.isfinite(volume):
+            raise CandleContractError(f"NONFINITE_volume:{symbol}:{index}")
+        if volume < 0:
+            raise CandleContractError(f"NEGATIVE_volume:{symbol}:{index}")
+        out.append({"symbol": symbol,
+                    "timeframe": TIMEFRAME_NAMES.get(interval_seconds, f"M{interval_seconds // 60}"),
+                    "timestamp": timestamp, "open": opened, "high": high,
+                    "low": low, "close": close, "volume": volume})
+    return out
+
+
+def _timestamp_seconds(row: Any) -> float | None:
+    if not isinstance(row, dict):
+        return None
+    try:
+        stamp = float(row.get("timestamp"))
+        if stamp > 10_000_000_000:
+            stamp /= 1000.0
+        return stamp if math.isfinite(stamp) and stamp > 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def closed_candles(rows: Any, interval_seconds: int, *, now: float | None = None,
+                   clock_skew_seconds: float = 0.0) -> list[dict[str, Any]]:
+    """Return provider bars whose interval has ended; never confirm a forming bar."""
+    observed = time.time() if now is None else float(now)
+    interval = int(interval_seconds)
+    if interval <= 0 or not isinstance(rows, list):
+        return []
+    result = []
+    for row in rows:
+        stamp = _timestamp_seconds(row)
+        if stamp is None or stamp + interval > observed + float(clock_skew_seconds):
+            continue
+        normalized = dict(row)
+        normalized["timestamp"] = stamp
+        result.append(normalized)
+    result.sort(key=lambda item: float(item["timestamp"]))
+    return result
+
+
+def freshness(rows: Any, max_age_seconds: int | float = 900,
+              now: float | None = None) -> tuple[bool, float | None]:
+    """Return freshness and age for the latest norma
