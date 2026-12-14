@@ -1,0 +1,118 @@
+      now: float | None = None) -> dict[str, Any]:
+    """POST only to a fixed HTTPS endpoint; reject redirects and ambient proxies.
+
+    This function is not invoked by this change. It returns only status codes,
+    never response bodies, headers, exceptions, or key material.
+    """
+    url = _validate_endpoint(endpoint)
+    # Trusted configuration must never be taken from an incoming request.
+    if trusted_endpoint is None or url != _validate_endpoint(trusted_endpoint):
+        _reject("DESTINATION_NOT_TRUSTED")
+    if (type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds)
+            or not 0 < timeout_seconds <= 30):
+        _reject("TIMEOUT_INVALID")
+    body, headers = build_signed_request(snapshot, key=key, key_id=key_id,
+                                         issuer=issuer, audience=audience, now=now)
+    request = Request(url, data=body, headers=headers, method="POST")
+    opener = build_opener(ProxyHandler({}), HTTPSHandler(context=_tls_context()), _NoRedirect())
+    try:
+        with opener.open(request, timeout=float(timeout_seconds)) as response:
+            status = response.getcode()
+            # Do not read/log response body; cap bytes consumed for resource safety.
+            response.read(1024)
+            if type(status) is not int or not 200 <= status < 300:
+                _reject("REMOTE_HTTP_REJECTED")
+            return {"ok": True, "http_status": status, "read_only": True,
+                    "execution_allowed": False}
+    except TransportRejected:
+        raise
+    except HTTPError as exc:
+        _reject("REMOTE_HTTP_REJECTED")
+    except (URLError, OSError, TimeoutError, ValueError):
+        _reject("HTTPS_TRANSPORT_FAILED")
+
+
+class SQLiteNonceLedger:
+    """Durable replay ledger; database path must be private persistent storage.
+
+    The instance owns no secret. Any filesystem, permission, concurrency, or
+    capacity error fails closed. A notebook restart must retain this DB to keep
+    replay protection across process restarts; otherwise do not enable delivery.
+    """
+    def __init__(self, path: str | Path, *, max_entries: int = MAX_NONCES):
+        if type(max_entries) is not int or not 1 <= max_entries <= MAX_NONCES:
+            _reject("LEDGER_CONFIGURATION_INVALID")
+        self.path = Path(path)
+        self.max_entries = max_entries
+        try:
+            if self.path.is_symlink() or (self.path.exists() and not self.path.is_file()):
+                _reject("LEDGER_PATH_UNSAFE")
+            if (not self.path.parent.is_dir() or self.path.parent.is_symlink()
+                    or stat.S_IMODE(self.path.parent.stat().st_mode) & 0o077):
+                _reject("LEDGER_PATH_UNAVAILABLE")
+            if self.path.exists():
+                mode = stat.S_IMODE(self.path.stat().st_mode)
+                if mode & 0o077:
+                    _reject("LEDGER_PERMISSIONS_UNSAFE")
+            else:
+                # Create private before SQLite opens it; fail on a concurrent
+                # creator rather than accepting an unreviewed path or mode.
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                os.close(fd)
+            db = self._connect()
+            try:
+                db.execute("PRAGMA journal_mode=DELETE")
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("CREATE TABLE IF NOT EXISTS consumed_nonce ("
+                           "issuer TEXT NOT NULL, audience TEXT NOT NULL, nonce TEXT NOT NULL, "
+                           "issued_at REAL NOT NULL, PRIMARY KEY (issuer, audience, nonce))")
+            finally:
+                db.close()
+            self.path.chmod(0o600)
+        except TransportRejected:
+            raise
+        except Exception:
+            _reject("LEDGER_UNAVAILABLE")
+
+    def _connect(self):
+        db = sqlite3.connect(str(self.path), timeout=2.0, isolation_level=None)
+        db.execute("PRAGMA busy_timeout=2000")
+        return db
+
+    def claim(self, issuer: str, audience: str, nonce: str, *, now: float,
+              retention_seconds: int = 300) -> None:
+        db = None
+        try:
+            db = self._connect()
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM consumed_nonce WHERE issued_at < ?",
+                       (now - retention_seconds,))
+            duplicate = db.execute(
+                "SELECT 1 FROM consumed_nonce WHERE issuer=? AND audience=? AND nonce=?",
+                (issuer, audience, nonce)).fetchone()
+            if duplicate:
+                db.execute("ROLLBACK")
+                _reject("REPLAY_DETECTED")
+            count = db.execute("SELECT COUNT(*) FROM consumed_nonce").fetchone()[0]
+            if count >= self.max_entries:
+                db.execute("ROLLBACK")
+                _reject("LEDGER_CAPACITY_REACHED")
+            db.execute("INSERT INTO consumed_nonce(issuer,audience,nonce,issued_at) VALUES(?,?,?,?)",
+                       (issuer, audience, nonce, now))
+            db.execute("COMMIT")
+        except sqlite3.IntegrityError:
+            _reject("REPLAY_DETECTED")
+        except TransportRejected:
+            raise
+        except Exception:
+            _reject("LEDGER_UNAVAILABLE")
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    _reject("LEDGER_UNAVAILABLE")
+
+
+def verify_signed_request(body: bytes, headers: dict[str, Any], *, key: bytes,
+            
