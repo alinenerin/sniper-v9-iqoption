@@ -1,0 +1,150 @@
+"""Offline-capable authenticated transport primitives for V16 -> private Kaggle.
+
+This module does NOT add/enable an HTTP route, fetch candles, read credentials,
+contact IQ Option, execute models, or send orders. It only builds a signed HTTPS
+request and verifies a supplied request at the receiver boundary. The caller
+must obtain a >=32-byte HMAC key from a secret manager and pass it in memory.
+
+Protocol v1: fixed POST path, TLS certificate/hostname verification, canonical
+JSON, HMAC-SHA256 over method/path/key-id/body, authenticated issuer/audience,
+source claim, snapshot hash, timestamp, expiry, and random nonce. Receiver use
+requires a durable private SQLite replay ledger; any failure rejects the batch.
+HMAC authenticates the configured key holder, not the upstream broker by itself.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import secrets
+import sqlite3
+import ssl
+import stat
+import time
+from pathlib import Path
+from typing import Any, Callable
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import (HTTPSHandler, HTTPRedirectHandler, ProxyHandler,
+                            Request, build_opener)
+
+from market_data_contract import (snapshot_id as contract_snapshot_id,
+                                  validate_snapshot_envelope,
+                                  validate_snapshot_freshness)
+
+VERSION = 1
+PATH = "/v16/candles/v1"
+CONTENT_TYPE = "application/json"
+DOMAIN = b"V16-KAGGLE-TRANSPORT/1\n"
+MAX_BODY_BYTES = 4_000_000
+MAX_SNAPSHOT_AGE = 180
+MAX_CLOCK_SKEW_SECONDS = 90
+MAX_TTL_SECONDS = 180
+MAX_NONCES = 100_000
+_KEY_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_IDENTITY = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
+_NONCE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+_SIG = re.compile(r"^[0-9a-f]{64}$")
+
+
+class TransportRejected(ValueError):
+    """Sanitized fail-closed protocol error; contains no payload or secret."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def _reject(code: str = "REQUEST_REJECTED") -> None:
+    raise TransportRejected(code) from None
+
+
+def _canonical_json(value: Any) -> bytes:
+    try:
+        data = json.dumps(value, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError, OverflowError):
+        _reject("INVALID_JSON_VALUE")
+    if len(data) > MAX_BODY_BYTES:
+        _reject("BODY_TOO_LARGE")
+    return data
+
+
+def _parse_json_strict(raw: bytes) -> dict[str, Any]:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BODY_BYTES:
+        _reject("BODY_SIZE_INVALID")
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate key")
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                           parse_constant=lambda _v: (_ for _ in ()).throw(ValueError("constant")))
+    except (ValueError, UnicodeError, TypeError):
+        _reject("BODY_INVALID_JSON")
+    if type(value) is not dict:
+        _reject("BODY_NOT_OBJECT")
+    return value
+
+
+def _key_bytes(key: bytes) -> bytes:
+    if type(key) is not bytes or len(key) < 32 or len(key) > 128:
+        _reject("HMAC_KEY_INVALID")
+    return key
+
+
+def _identity(value: Any, *, field: str) -> str:
+    if type(value) is not str or not _IDENTITY.fullmatch(value):
+        _reject(field + "_INVALID")
+    return value
+
+
+def _key_id(value: Any) -> str:
+    if type(value) is not str or not _KEY_ID.fullmatch(value):
+        _reject("KEY_ID_INVALID")
+    return value
+
+
+def _timestamp(value: Any) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        _reject("TIMESTAMP_INVALID")
+    return float(value)
+
+
+def _snapshot_contract(snapshot: Any, *, now: float) -> str:
+    if type(snapshot) is not dict:
+        _reject("SNAPSHOT_INVALID")
+    if (snapshot.get("read_only") is not True
+            or snapshot.get("execution_allowed") is not False
+            or snapshot.get("executor_enabled", False) is not False
+            or snapshot.get("signal_actionable", False) is not False):
+        _reject("SNAPSHOT_READONLY_GUARD_FAILED")
+    # Preserve the repository's existing provider-neutral snapshot contract;
+    # reject unbound, partial, contradictory, stale, or forming market data.
+    try:
+        envelope = validate_snapshot_envelope(snapshot)
+        if envelope.get("ok") is not True:
+            _reject("SNAPSHOT_CONTRACT_INVALID")
+        symbols = snapshot["symbols"]
+        for symbol_data in symbols.values():
+            for frame_name in ("m1", "m5"):
+                rows = symbol_data[frame_name]["candles"]
+                for row in rows:
+                    for field in ("timestamp", "open", "high", "low", "close", "volume"):
+                        value = row.get(field) if type(row) is dict else None
+                        if (type(value) not in (int, float)
+                                or not math.isfinite(float(value))):
+                            _reject("SNAPSHOT_CANDLE_INVALID")
+
+        freshness = validate_snapshot_freshness(
+            snapshot.get("symbols"), now=now, max_m1_age_seconds=120,
+            max_m5_close_age_seconds=300, max_m1_skew_seconds=120,
+            max_m5_skew_seconds=300, min
