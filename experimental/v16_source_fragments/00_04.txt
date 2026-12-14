@@ -1,0 +1,71 @@
+.append("SNAPSHOT_MAP_SYMBOLS_COLLIDE")
+    # Coverage must match both the requested batch and the collected batch.
+    # Matching a partial collected list alone must not conceal missing symbols.
+    if set(map_keys) != set(collected_keys) or set(map_keys) != set(requested_keys):
+        errors.append("SNAPSHOT_MAP_COVERAGE_MISMATCH")
+
+    def interval_matches(value: Any, expected_seconds: int) -> bool:
+        if isinstance(value, bool):
+            return False
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return math.isfinite(parsed) and parsed.is_integer() and int(parsed) == expected_seconds
+
+    expected = {"m1": 60, "m5": 300}
+    for raw_symbol, pair in data.items():
+        symbol = canonical(raw_symbol) or str(raw_symbol)
+        if not isinstance(pair, dict):
+            errors.append(f"{symbol}:PAIR_PAYLOAD_INVALID")
+            continue
+        for key, interval in expected.items():
+            block = pair.get(key)
+            if block is None:
+                errors.append(f"{symbol}:{key.upper()}_PAYLOAD_MISSING")
+                continue
+            if not isinstance(block, dict):
+                errors.append(f"{symbol}:{key.upper()}_PAYLOAD_INVALID")
+                continue
+            for field in ("symbol", "symbol_requested", "symbol_normalized", "symbol_sent_to_provider"):
+                value = block.get(field)
+                if value is not None and canonical(value) != symbol:
+                    errors.append(f"{symbol}:{key.upper()}_{field.upper()}_MISMATCH")
+            for field in ("interval_seconds", "interval"):
+                raw_interval = block.get(field)
+                if raw_interval is not None and not interval_matches(raw_interval, interval):
+                    errors.append(f"{symbol}:{key.upper()}_INTERVAL_MISMATCH")
+            aliases = {60: {"M1", "1M", "1MIN", "1MINUTE", "60", "60S"},
+                       300: {"M5", "5M", "5MIN", "5MINUTE", "300", "300S"}}
+            def timeframe_matches(value: Any) -> bool:
+                if isinstance(value, bool):
+                    return False
+                if isinstance(value, (int, float)):
+                    return interval_matches(value, interval)
+                return str(value).strip().upper().replace(" ", "") in aliases[interval]
+
+            timeframe = block.get("timeframe")
+            if timeframe is not None and not timeframe_matches(timeframe):
+                errors.append(f"{symbol}:{key.upper()}_TIMEFRAME_MISMATCH")
+            rows = block.get("candles", [])
+            if not isinstance(rows, list):
+                errors.append(f"{symbol}:{key.upper()}_CANDLES_NOT_LIST")
+                continue
+            for index, row in enumerate(rows):
+                if not isinstance(row, dict):
+                    errors.append(f"{symbol}:{key.upper()}_CANDLE_NOT_OBJECT:{index}")
+                    continue
+                for field in ("symbol", "symbol_requested", "symbol_normalized", "symbol_sent_to_provider"):
+                    row_symbol = row.get(field)
+                    if row_symbol is not None and canonical(row_symbol) != symbol:
+                        errors.append(f"{symbol}:{key.upper()}_CANDLE_SYMBOL_MISMATCH:{index}")
+                for field in ("interval_seconds", "interval"):
+                    row_interval = row.get(field)
+                    if row_interval is not None and not interval_matches(row_interval, interval):
+                        errors.append(f"{symbol}:{key.upper()}_CANDLE_INTERVAL_MISMATCH:{index}")
+                row_timeframe = row.get("timeframe")
+                if row_timeframe is not None and not timeframe_matches(row_timeframe):
+                    errors.append(f"{symbol}:{key.upper()}_CANDLE_TIMEFRAME_MISMATCH:{index}")
+
+    return {"ok": not errors, "errors": errors, "read_only": True}
+
