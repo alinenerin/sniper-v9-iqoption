@@ -1,0 +1,88 @@
+'timesfm', 'xgboost', 'finbert'):
+        item = components.get(name)
+        report = reports.get(name)
+        _require(type(item) is dict and type(report) is dict)
+        _require(item.get('read_only') is True and report.get('read_only') is True and report.get('execution_allowed') is False)
+        role_ok = True
+        if require_live_committee:
+            role, authority = expected_roles[name]
+            expected_state = ('executed_and_fused' if authority in ('fused', 'safety')
+                              and report.get('status') == 'inference_ok'
+                              else 'executed_advisory_only' if authority == 'advisory'
+                              and report.get('status') == 'inference_ok'
+                              else 'declared_or_blocked')
+            role_ok = (report.get('contract_version') == '1.0'
+                       and report.get('symbol') == symbol
+                       and report.get('role') == role and report.get('authority') == authority
+                       and report.get('state') == expected_state)
+        # Success is deliberately stricter than the local component's status.
+        inference_verified = (role_ok and item.get('status') == 'inference_ok'
+                              and item.get('snapshot_id') == snapshot
+                              and report.get('status') == 'inference_ok'
+                              and report.get('snapshot_id') == snapshot
+                              and report.get('expected_snapshot_id') == snapshot)
+        requires_fusion = name in ('smc', 'vsa', 'darts', 'timesfm', 'xgboost')
+        part = fusion.get(name)
+        fused = type(part) is dict and part.get('status') == 'inference_ok'
+        proven = inference_verified and (not requires_fusion or fused)
+        summary[name] = {'status': 'executed' if proven else 'unavailable_or_unverified',
+                         'inference_status': 'verified' if inference_verified else 'unavailable_or_unverified',
+                         'snapshot_id': snapshot,
+                         'component_snapshot_matched': item.get('snapshot_id') == snapshot,
+                         'specialist_snapshot_matched': (report.get('snapshot_id') == snapshot
+                                                         and report.get('expected_snapshot_id') == snapshot),
+                         'fusion_status_ok': (type(fusion.get(name)) is dict and
+                                              fusion[name].get('status') == 'inference_ok')}
+        if not proven:
+            veto = fusion.get('darts_safety')
+            if inference_verified and requires_fusion and not fused:
+                summary[name]['reason'] = ('DARTS_HARD_VETO' if type(veto) is dict
+                                           and veto.get('status') == 'hard_veto'
+                                           else 'FUSION_NOT_APPLIED')
+            else:
+                summary[name]['reason'] = _safe_reason(item.get('reason')) or 'EVIDENCE_NOT_VERIFIED'
+    m5 = a.get('m5_confirmation')
+    _require(type(m5) is dict and m5.get('status') == 'blocked' and m5.get('confirmed') is False)
+    _require(m5.get('execution_allowed') is False and m5.get('read_only') is True)
+    if m5.get('analysis_snapshot_id') is not None:
+        _require(m5.get('analysis_snapshot_id') == snapshot)
+    if m5.get('snapshot_id') is not None:
+        _require(type(m5.get('snapshot_id')) is str
+                 and re.fullmatch(r'[0-9a-f]{24,64}', m5['snapshot_id']) is not None)
+    vote_evidence = a.get('m5_vote_evidence')
+    if require_live_committee:
+        _require(type(vote_evidence) is dict)
+    if vote_evidence is not None:
+        _require(type(vote_evidence) is dict
+                 and vote_evidence.get('snapshot_id') == snapshot
+                 and vote_evidence.get('read_only') is True
+                 and vote_evidence.get('execution_allowed') is False)
+        if require_live_committee:
+            age = vote_evidence.get('closed_candle_age_seconds')
+            _require(vote_evidence.get('source') == 'market_data.json:m5_candles'
+                     and not isinstance(age, bool) and isinstance(age, (int, float))
+                     and math.isfinite(age) and 0 <= age <= 300)
+    base['components'] = summary
+    base['snapshot_id'] = snapshot
+    # The content hash proves bundle identity only, not IQ Option/provider origin.
+    base['provenance_status'] = 'snapshot_bound_provider_unverified'
+    base['final_m5_status'] = 'blocked'
+    base['final_m5_reason'] = _safe_reason(m5.get('reason')) or 'FINAL_M5_UNVERIFIED'
+    return base
+
+
+def analyze_validated_candles(symbol, m1_candles, m5_candles, *, market='binary', timeout=60, expected_snapshot=None):
+    """Run the real engine and bind its projection to these exact M1/M5 rows."""
+    bundle = {'market': market, 'symbol': symbol,
+              'm1_candles': m1_candles, 'm5_candles': m5_candles}
+    input_snapshot = snapshot_id(bundle)
+    if expected_snapshot is not None and expected_snapshot != input_snapshot:
+        raise AnalysisContractError('ANALYSIS_CONTRACT_INVALID')
+    try:
+        clean_m1, clean_m5 = _validate(symbol, market, m1_candles, m5_candles, time.time())
+    except ScanInputError as exc:
+        raise AnalysisContractError('ANALYSIS_CONTRACT_INVALID') from exc
+    validated_bundle = {'market': market, 'symbol': symbol,
+                        'm1_candles': clean_m1, 'm5_candles': clean_m5}
+    validated_snapshot = snapshot_id(validated_bundle)
+    result
