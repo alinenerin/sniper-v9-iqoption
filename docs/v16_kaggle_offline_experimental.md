@@ -1,7 +1,7 @@
 # V16 Kaggle: experimental offline components
 
-The four experimental source files are present in full on this branch. The checked-in fragments and restoration script remain as a backup; the script verifies SHA-256 before writing. The M1 collection buffer requests 1,001 candles to allow 1,000 closed candles when the latest one is open.
+The Kaggle-related transport, receiver, and model bridge are isolated research components. Their tests cover the synthetic transport/receiver path only. They do not establish broker-origin attestation, an always-on Kaggle HTTP receiver, a private Kaggle notebook owned by the intended account, a live-data handoff, or production inference.
 
-Run the synthetic tests with `python -m unittest tests.test_v16_kaggle_producer tests.test_v16_kaggle_transport tests.test_v16_kaggle_receiver`.
+Kaggle Kernels run as batch executions. The current signed HTTPS receiver protocol is not an endpoint hosted by Kaggle, and the current Kaggle account discovery returned a public notebook belonging to the profile `liaalmeida`; do not overwrite it or send live market snapshots until account ownership, a new private kernel, and a private input/output lifecycle are explicitly verified. Never enable internet for the research notebook or permit it to fetch candles, broker credentials, news, or place orders. Use synthetic fixtures for CI.
 
-This is an offline experiment, not a deployment or complete end-to-end integration. Source provenance, a safe live channel and execution with real market candles have not been established. Do not transmit real candles or place orders. No gateway or deployment is enabled by this branch.
+Until the private batch workflow and provenance boundary are implemented and tested end to end, do not transmit live candles to Kaggle. Any Kaggle output is diagnostic only: `origin_verified=false`, `signal_actionable=false`, `execution_allowed=false`.
