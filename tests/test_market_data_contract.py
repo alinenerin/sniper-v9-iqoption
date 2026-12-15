@@ -75,13 +75,24 @@ class TestMarketDataContract(unittest.TestCase):
         now = 9750
         m5 = [candle(300 * i) for i in range(1, 32)]
         data = {
-            'EURUSD': {'m1': [candle(9720)], 'm5': m5},
-            'GBPUSD': {'m1': [candle(9660)], 'm5': m5},
+            # At 9750 the 9720 M1 is still forming; use the most recent
+            # closed candles for a positive freshness/coverage fixture.
+            'EURUSD': {'m1': [candle(9660)], 'm5': m5},
+            'GBPUSD': {'m1': [candle(9600)], 'm5': m5},
         }
         result = validate_snapshot_freshness(data, now=now)
         self.assertTrue(result['ok'], result['errors'])
         self.assertEqual(result['m1_spread_seconds'], 60)
         self.assertEqual(result['symbols']['EURUSD']['m5_closed_count'], 31)
+
+    def test_snapshot_rejects_forming_m1_even_when_m5_is_fresh(self):
+        now = 9750
+        m5 = [candle(300 * i) for i in range(1, 32)]
+        data = {'EURUSD': {'m1': [candle(9720)], 'm5': m5}}
+        result = validate_snapshot_freshness(data, now=now)
+        self.assertFalse(result['ok'])
+        self.assertIn('EURUSD:M1_FORMING_CANDLES:1', result['errors'])
+        self.assertIn('EURUSD:M1_NO_CLOSED_CANDLES', result['errors'])
 
     def test_snapshot_rejects_stale_symbol_even_if_others_are_fresh(self):
         now = 9750

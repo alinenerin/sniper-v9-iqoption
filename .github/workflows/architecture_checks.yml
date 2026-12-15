@@ -39,3 +39,7 @@ jobs:
           PY
       - name: Test market-data contract regression cases
         run: python -m unittest -v test_market_data_contract.py
+      - name: Test snapshot freshness and offline Kaggle boundaries
+        run: |
+          python -m unittest -v tests.test_market_data_contract tests.test_snapshot_batch_m3
+          python -m unittest -v tests.test_v16_kaggle_producer tests.test_v16_kaggle_transport tests.test_v16_kaggle_receiver
