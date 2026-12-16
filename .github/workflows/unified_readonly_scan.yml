@@ -138,16 +138,37 @@ jobs:
         run: echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
       - name: Verify and repair cached dependencies
         if: github.event.inputs.technical_test_mode != 'true'
+        env:
+          PYTHON_ENV_CACHE_HIT: ${{ steps.python-env-cache.outputs.cache-hit }}
         run: |
-          python -m pip install --disable-pip-version-check -r requirements.txt
-          python -m pip install --disable-pip-version-check 'Darts>=0.30,<1.0' 'timesfm>=1.3.0' 'torch>=2.2' 'transformers>=4.40' sentencepiece requests 'xgboost>=2.0' scikit-learn
-          python - <<'PYDEPS'
+          verify_started=$(date +%s)
+          if [ "$PYTHON_ENV_CACHE_HIT" = "true" ]; then
+            echo 'python_env_cache=hit; skipping reinstall, verifying imports only'
+          else
+            echo 'python_env_cache=miss; installing dependencies'
+            python -m pip install --disable-pip-version-check -r requirements.txt
+            python -m pip install --disable-pip-version-check 'Darts>=0.30,<1.0' 'timesfm>=1.3.0' 'torch>=2.2' 'transformers>=4.40' sentencepiece requests 'xgboost>=2.0' scikit-learn
+          fi
+          if ! python - <<'PYDEPS'
           import importlib.metadata as metadata
           import numpy, pytz, pandas, requests, darts, timesfm, torch
           for module, package in ((darts, 'darts'), (timesfm, 'timesfm'), (torch, 'torch')):
               print(f'{package}_import=OK version={metadata.version(package)}')
           print('core_dependencies=OK', numpy.__version__, pytz.__version__)
           PYDEPS
+          then
+            echo 'cached_dependencies_broken=repairing_with_reinstall'
+            python -m pip install --disable-pip-version-check -r requirements.txt
+            python -m pip install --disable-pip-version-check 'Darts>=0.30,<1.0' 'timesfm>=1.3.0' 'torch>=2.2' 'transformers>=4.40' sentencepiece requests 'xgboost>=2.0' scikit-learn
+            python - <<'PYDEPS'
+          import importlib.metadata as metadata
+          import numpy, pytz, pandas, requests, darts, timesfm, torch
+          for module, package in ((darts, 'darts'), (timesfm, 'timesfm'), (torch, 'torch')):
+              print(f'{package}_import=OK version={metadata.version(package)}')
+          print('core_dependencies=OK', numpy.__version__, pytz.__version__)
+          PYDEPS
+          fi
+          echo "verify_dependencies_seconds=$(( $(date +%s) - verify_started ))"
       - name: Architecture guard
         run: |
           python audit_architecture.py
