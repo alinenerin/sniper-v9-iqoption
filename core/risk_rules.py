@@ -141,3 +141,57 @@ def evaluate_risk_rules(history: Iterable[Mapping[str, Any]] | None,
         "read_only": True,
         "execution_allowed": False,
     }
+
+
+# --- Forex Supreme weekly management (hypothetical history only) ---
+FOREX_WEEKLY_TARGET_USD = 200.0       # reference goal (~R$1.000), not an obligation
+FOREX_MAX_TRADES_PER_DAY = 1
+FOREX_MAX_TRADES_PER_WEEK = 5
+FOREX_MAX_LOSSES_PER_WEEK = 2
+
+
+def evaluate_forex_weekly(history, at=None, weekly_loss_limit_usd=None):
+    """Forex plan management over hypothetical outcomes.
+
+    1 main operation/day, max 5/week, zero Gale (never increase size to
+    recover -- enforced by the daily cap), stop the week after 2 losses
+    or the configured financial limit. Weekly target is reference only.
+    """
+    from datetime import timedelta
+    moment = _epoch(at)
+    if moment is None:
+        moment = datetime.now(timezone.utc).timestamp()
+    now = datetime.fromtimestamp(moment, timezone.utc)
+    week_start = (now - timedelta(days=now.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0).timestamp()
+    rows = []
+    for item in history or []:
+        if not isinstance(item, Mapping):
+            continue
+        stamp = _epoch(item.get("timestamp", item.get("time_utc")))
+        if stamp is None or stamp > moment:
+            continue
+        rows.append({"timestamp": stamp,
+                     "outcome": str(item.get("outcome") or "").lower(),
+                     "pnl_usd": item.get("pnl_usd")})
+    week = [r for r in rows if r["timestamp"] >= week_start]
+    today = [r for r in week
+             if datetime.fromtimestamp(r["timestamp"], timezone.utc).date() == now.date()]
+    losses = sum(1 for r in week if r["outcome"] == "loss")
+    pnl = sum(float(r["pnl_usd"]) for r in week
+              if isinstance(r["pnl_usd"], (int, float)))
+    reasons = []
+    if len(today) >= FOREX_MAX_TRADES_PER_DAY:
+        reasons.append("FOREX_DAILY_LIMIT_1_OPERATION")
+    if len(week) >= FOREX_MAX_TRADES_PER_WEEK:
+        reasons.append("FOREX_WEEKLY_LIMIT_5_OPERATIONS")
+    if losses >= FOREX_MAX_LOSSES_PER_WEEK:
+        reasons.append("FOREX_WEEKLY_LOSS_LIMIT_STOP_AND_REVIEW")
+    if weekly_loss_limit_usd is not None and pnl <= -abs(float(weekly_loss_limit_usd)):
+        reasons.append("FOREX_WEEKLY_FINANCIAL_LIMIT_STOP_AND_REVIEW")
+    return {"allowed": not reasons, "reasons": reasons,
+            "trades_today": len(today), "trades_week": len(week),
+            "losses_week": losses, "pnl_week_usd": round(pnl, 2),
+            "weekly_target_usd_reference": FOREX_WEEKLY_TARGET_USD,
+            "zero_gale": True, "hypothetical_only": True,
+            "read_only": True, "execution_allowed": False}
