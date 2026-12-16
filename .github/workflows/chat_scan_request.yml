@@ -34,7 +34,7 @@ jobs:
             -f fast_mode=true \
             -f sniper_mode=false \
             -f no_score_mode=false \
-            -f market=binary \
+            -f market=unified \
             -f request_issue="$ISSUE_NUMBER"
           gh api "repos/$REPOSITORY/issues/$ISSUE_NUMBER/comments" \
             -f body="Pedido de Scan recebido. O workflow foi acionado em modo somente leitura; o resumo será publicado aqui quando a execução terminar."
