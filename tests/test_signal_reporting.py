@@ -60,7 +60,7 @@ class SignalReportingTest(unittest.TestCase):
         self.assertIs(analysis["signal_actionable"], True)
         self.assertEqual(analysis["timing_status"], "VALID")
         self.assertEqual(len(collections["signals_actionable"]), 1)
-        self.assertIn("entrar agora", analysis["user_message"])
+        self.assertIn("MUSE TRADING· SINAL OFICIAL", analysis["user_message"])
 
     def test_unapproved_analysis_does_not_emit_signal(self):
         analysis = {
@@ -84,6 +84,32 @@ class SignalReportingTest(unittest.TestCase):
         self.assertIn("SCORE_BELOW_MINIMUM", analysis["user_message"])
         self.assertEqual(collections["signals_emitted"], [])
         self.assertIsNone(collections["best_signal"])
+
+
+    def test_official_signal_format_exact(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        brt = ZoneInfo("America/Sao_Paulo")
+        formation = datetime(2026, 12, 16, 17, 40, tzinfo=brt).timestamp()
+        analysis = self.approved_analysis(actionable=True)
+        analysis["symbol"] = "AUDJPY"
+        analysis["entry_timing"] = {
+            "valid": True, "timeframe": "M1",
+            "formation_timestamp": formation,
+            "entry_timestamp": formation + 42,
+            "expiry_timestamp": formation + 180,
+            "exact_second": 42, "execution_allowed": False,
+        }
+        analysis["actionability_checked_at_utc"] = "2026-12-16T20:39:10+00:00"
+        add_signal_fields(analysis)
+        self.assertEqual(analysis["user_message"], (
+            "🏛️ MUSE TRADING· SINAL OFICIAL\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "💵 PAR DE MOEDA: AUDJPY\n"
+            "🕒 Vela de formação: 17:40 | ⏱️ Melhor entrada: 17:40:42\n"
+            "💡 Operação: PUT (Venda)\n"
+            "⏳ Expiração: M3 → Fechamento: 17:43:00"
+        ))
 
     def test_summary_has_required_emission_header_and_markers(self):
         expired = self.approved_analysis(

@@ -219,21 +219,25 @@ class ReportTimingIsolationTests(unittest.TestCase):
             spec.loader.exec_module(module)
         return module
 
-    def test_report_standard_mode_retains_120_seconds_and_existing_expiry(self):
+    def test_report_standard_mode_uses_official_calculated_entry_second(self):
+        # Official contract approved by Aline: calculated entry second inside
+        # the formation candle, M3 expiry at the close, in every mode.
         report = self.load_report_module()
-        original_expiry = {"duration_seconds": 60, "timeframe": "M1"}
         analysis = {
             "market": "binary", "symbol": "EURUSD", "approved": True,
-            "direction_confirmed": "CALL", "expiration": dict(original_expiry),
+            "direction_confirmed": "CALL", "expiration": {"duration_seconds": 60},
         }
         report._finalize_signal_actionability(
             analysis, datetime.fromtimestamp(1800000001.25, timezone.utc),
         )
-        self.assertEqual(analysis["entry_timing"]["minimum_lead_seconds"], 120)
-        self.assertGreaterEqual(analysis["entry_timing"]["lead_time_seconds"], 120)
-        self.assertEqual(analysis["entry_timing"]["expiration_timeframe"], "M1")
-        self.assertEqual(analysis["entry_timing"]["expiration_duration_seconds"], 60)
-        self.assertEqual(analysis["expiration"], original_expiry)
+        timing = analysis["entry_timing"]
+        self.assertEqual(timing["minimum_lead_seconds"], 5)
+        self.assertTrue(5 <= timing["exact_second"] <= 50)
+        self.assertEqual(timing["entry_timestamp"],
+                         timing["formation_timestamp"] + timing["exact_second"])
+        self.assertEqual(timing["expiration_timeframe"], "M3")
+        self.assertEqual(timing["expiry_timestamp"], timing["formation_timestamp"] + 180)
+        self.assertEqual(analysis["expiration"]["timeframe"], "M3")
 
     def test_report_sniper_mode_alone_uses_five_second_m1_m3_timing(self):
         report = self.load_report_module()
@@ -247,10 +251,13 @@ class ReportTimingIsolationTests(unittest.TestCase):
         self.assertEqual(analysis["entry_timing"]["minimum_lead_seconds"], 5)
         self.assertEqual(analysis["entry_timing"]["timeframe"], "M1")
         self.assertEqual(analysis["entry_timing"]["expiration_timeframe"], "M3")
-        self.assertEqual(analysis["entry_timing"]["expiration_duration_seconds"], 180)
+        self.assertTrue(5 <= analysis["entry_timing"]["exact_second"] <= 50)
+        self.assertEqual(analysis["entry_timing"]["expiry_timestamp"],
+                         analysis["entry_timing"]["formation_timestamp"] + 180)
         self.assertEqual(analysis["expiration"]["entry_timeframe"], "M1")
         self.assertEqual(analysis["expiration"]["timeframe"], "M3")
-        self.assertEqual(analysis["expiration"]["duration_seconds"], 180)
+        self.assertEqual(analysis["expiration"]["duration_seconds"],
+                         analysis["entry_timing"]["expiration_duration_seconds"])
         self.assertTrue(analysis["approved"])
 
 

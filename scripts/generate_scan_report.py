@@ -56,6 +56,44 @@ M5_DATA_UNAVAILABLE_REASONS = {
 }
 FINAL_M1_MAX_AGE_SECONDS = 90
 
+LIVE_BUFFER_SOURCE = "IQ_OPTION_DIRECT_LIVE_STREAM_BUFFER"
+DIRECT_FINAL_SOURCE = "READONLY_GATEWAY_DIRECT_PER_SYMBOL_NO_CACHE"
+
+
+def _numeric(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if number == number and abs(number) != float("inf") else None
+
+
+def _final_timing_verified(payload: Any, max_closed_age_seconds: float) -> bool:
+    """Accept direct uncached timing or a provably fresh live-stream buffer.
+
+    Fail-closed: any missing/stale provenance field means not verified.
+    Freshness limits are unchanged; only the provenance shape is recognized.
+    """
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("read_only") is not True or payload.get("reason") is not None:
+        return False
+    if payload.get("status", "ok") != "ok":
+        return False
+    if payload.get("cache_used") is False:
+        return True
+    if payload.get("source") != LIVE_BUFFER_SOURCE or payload.get("cache_used") is not True:
+        return False
+    if payload.get("stream_fresh") is not True:
+        return False
+    stream_age = _numeric(payload.get("stream_update_age_seconds"))
+    closed_age = _numeric(payload.get("closed_candle_age_seconds"))
+    return (stream_age is not None and stream_age <= FINAL_M1_MAX_AGE_SECONDS
+            and closed_age is not None and closed_age <= max_closed_age_seconds)
+
+
 def _candles(payload: Any) -> list[dict[str, Any]]:
     """Accept the gateway's list or its usual {candles: [...]} envelope."""
     if isinstance(payload, list):
@@ -435,16 +473,19 @@ def _analysis_timing(market: str, result: dict[str, Any], candles: list[dict[str
                                else None)
     final_payload = final_timing if isinstance(final_timing, dict) else {}
     final_ts = final_payload.get("final_completed_timestamp")
-    final_verified = (
-        final_ts is not None
-        and final_payload.get("read_only") is True
-        and final_payload.get("cache_used") is False
-        and final_payload.get("status", "ok") == "ok"
-        and final_payload.get("reason") is None
-    )
+    final_verified = (final_ts is not None
+                      and _final_timing_verified(final_payload, FINAL_M1_MAX_AGE_SECONDS))
     timing = _timing_fields(candles, observed_at, final_ts if final_verified else None)
-    timing["source"] = "READONLY_GATEWAY_DIRECT_PER_SYMBOL_NO_CACHE" if final_verified else "analysis_snapshot"
-    timing["cache_used"] = False if final_verified else None
+    if final_verified:
+        timing["source"] = final_payload.get("source") or DIRECT_FINAL_SOURCE
+        timing["cache_used"] = final_payload.get("cache_used") is True
+        timing["stream_fresh"] = final_payload.get("stream_fresh") is True
+        timing["stream_update_age_seconds"] = final_payload.get("stream_update_age_seconds")
+        timing["closed_candle_age_seconds"] = final_payload.get("closed_candle_age_seconds")
+        timing["read_only"] = True
+    else:
+        timing["source"] = "analysis_snapshot"
+        timing["cache_used"] = None
     last_ts = (final_ts if final_verified else
                (candles[-1].get('timestamp') if candles else None))
     expiry_seconds = 60
@@ -494,12 +535,22 @@ def _finalize_signal_actionability(analysis: dict[str, Any], checked_at: datetim
         try:
             # Keep report importable in constrained/offline environments; missing
             # timing infrastructure fails closed for actionability, never open.
-            from engines.binary.sniper_timing import plan_sniper_window
-            timing = plan_sniper_window(
-                epoch=checked_at.timestamp(), timeframe="M1",
-                minimum_lead=5 if sniper_mode else 120,
-                expiration_timeframe="M3" if sniper_mode else None,
-            )
+            from engines.binary.sniper_timing import plan_official_entry, plan_sniper_window
+            if market in {"binary", "otc"}:
+                candle_timing_evidence = analysis.get("candle_timing") or {}
+                m5_evidence = analysis.get("m5_confirmation") or {}
+                timing = plan_official_entry(
+                    epoch=checked_at.timestamp(), direction=direction,
+                    score=analysis.get("score"),
+                    momentum_aligned=(True if m5_evidence.get("confirmed") is True else None),
+                    stream_age_seconds=candle_timing_evidence.get("stream_update_age_seconds"),
+                )
+            else:
+                timing = plan_sniper_window(
+                    epoch=checked_at.timestamp(), timeframe="M1",
+                    minimum_lead=5 if sniper_mode else 120,
+                    expiration_timeframe="M3" if sniper_mode else None,
+                )
         except (ImportError, ModuleNotFoundError):
             timing = {"valid": False, "reason": "SNIPER_TIMING_PLANNER_UNAVAILABLE",
                       "execution_allowed": False}
@@ -516,9 +567,9 @@ def _finalize_signal_actionability(analysis: dict[str, Any], checked_at: datetim
         "read_only": True,
         "execution_allowed": False,
     }
-    if sniper_mode and market == "binary":
+    if market in {"binary", "otc"} and timing.get("expiration_timeframe") == "M3":
         analysis["expiration"] = {
-            "duration_seconds": 180,
+            "duration_seconds": timing.get("expiration_duration_seconds"),
             "entry_timeframe": "M1",
             "timeframe": "M3",
             "entry_timestamp_utc": _iso(timing.get("entry_timestamp")),
@@ -538,8 +589,19 @@ def _finalize_signal_actionability(analysis: dict[str, Any], checked_at: datetim
 
     candle_timing = analysis.get("candle_timing") or {}
     last_m1 = _timestamp_epoch(candle_timing.get("last_candle_timestamp_utc"))
-    if (candle_timing.get("source") != "READONLY_GATEWAY_DIRECT_PER_SYMBOL_NO_CACHE"
-            or candle_timing.get("cache_used") is not False or last_m1 is None):
+    provenance_payload = {
+        "source": candle_timing.get("source"),
+        "read_only": True,
+        "cache_used": candle_timing.get("cache_used"),
+        "status": "ok",
+        "reason": None,
+        "stream_fresh": candle_timing.get("stream_fresh"),
+        "stream_update_age_seconds": candle_timing.get("stream_update_age_seconds"),
+        "closed_candle_age_seconds": candle_timing.get("closed_candle_age_seconds"),
+    }
+    if (last_m1 is None
+            or candle_timing.get("source") not in {DIRECT_FINAL_SOURCE, LIVE_BUFFER_SOURCE}
+            or not _final_timing_verified(provenance_payload, FINAL_M1_MAX_AGE_SECONDS)):
         reasons.append("FINAL_M1_TIMING_UNVERIFIED")
     else:
         m1_age = max(0.0, checked_at.timestamp() - (last_m1 + 60.0))
@@ -716,9 +778,8 @@ def _analyse(market: str, symbol: str, candles: list[dict[str, Any]], observed_a
         # analysis M5 rows for entry approval.
         final_m5_payload = final_payload.get("m5") if isinstance(final_payload.get("m5"), dict) else {}
         final_m5_rows = _candles(final_m5_payload.get("candles"))
-        final_m5_verified = (final_m5_payload.get("status") == "ok"
-                             and final_m5_payload.get("read_only") is True
-                             and final_m5_payload.get("cache_used") is False)
+        final_m5_verified = _final_timing_verified(
+            final_m5_payload, M5_ENTRY_MAX_CLOSED_AGE_SECONDS)
         entry_observed_at = max(observed_at, datetime.now(timezone.utc))
         if final_m5_verified:
             final_m5_snapshot_id = make_snapshot_id({
@@ -727,7 +788,7 @@ def _analyse(market: str, symbol: str, candles: list[dict[str, Any]], observed_a
             })
             m5_evidence = _m5_confirmation_evidence(
                 final_m5_rows, m5_direction, entry_observed_at, final_m5_snapshot_id,
-                source="final_timing.json:m5:READONLY_GATEWAY_DIRECT_PER_SYMBOL_NO_CACHE",
+                source=f"final_timing.json:m5:{final_m5_payload.get('source') or DIRECT_FINAL_SOURCE}",
             )
             m5_evidence["analysis_snapshot_id"] = bundle_snapshot_id
             m5_evidence["timing_snapshot_id"] = final_m5_snapshot_id

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from typing import Any, Iterable
 
 _VALID_DIRECTIONS = {"CALL", "PUT", "BUY", "SELL"}
@@ -17,6 +18,42 @@ def _as_epoch(value: Any) -> float | None:
         except (TypeError, ValueError, OverflowError):
             return None
     return None
+
+
+_BRT = ZoneInfo("America/Sao_Paulo")
+_OPERATION_LABELS = {
+    "CALL": "CALL (Compra)", "BUY": "CALL (Compra)",
+    "PUT": "PUT (Venda)", "SELL": "PUT (Venda)",
+}
+
+
+def format_official_signal(analysis: dict[str, Any]) -> str | None:
+    """Aline's official signal format; None when timing fields are missing."""
+    entry = analysis.get("entry_timing") or {}
+    entry_epoch = _as_epoch(entry.get("entry_timestamp") or entry.get("entry_at_utc"))
+    if entry_epoch is None:
+        return None
+    formation_epoch = _as_epoch(entry.get("formation_timestamp"))
+    if formation_epoch is None:
+        formation_epoch = float(int(entry_epoch // 60) * 60)
+    expiry_epoch = _as_epoch(entry.get("expiry_timestamp") or entry.get("expiry_at_utc"))
+    if expiry_epoch is None:
+        expiry_epoch = formation_epoch + 180
+    direction = str(analysis.get("direction_confirmed") or "").upper()
+    operation = _OPERATION_LABELS.get(direction)
+    if operation is None or not analysis.get("symbol"):
+        return None
+    formation = datetime.fromtimestamp(formation_epoch, _BRT).strftime("%H:%M")
+    entry_at = datetime.fromtimestamp(entry_epoch, _BRT).strftime("%H:%M:%S")
+    expiry_at = datetime.fromtimestamp(expiry_epoch, _BRT).strftime("%H:%M:%S")
+    return (
+        "🏛️ MUSE TRADING· SINAL OFICIAL\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"💵 PAR DE MOEDA: {analysis.get('symbol')}\n"
+        f"🕒 Vela de formação: {formation} | ⏱️ Melhor entrada: {entry_at}\n"
+        f"💡 Operação: {operation}\n"
+        f"⏳ Expiração: M3 → Fechamento: {expiry_at}"
+    )
 
 
 def timing_status(analysis: dict[str, Any]) -> str:
@@ -70,8 +107,9 @@ def add_signal_fields(analysis: dict[str, Any], issued_at_utc: str | None = None
             "issued_at_utc": issued,
         }
         score_text = f"{float(score):.1f}"
-        if status == "VALID":
-            message = f"SINAL {direction} {analysis.get('symbol')} | score {score_text} | entrar agora"
+        if status == "VALID" and analysis.get("signal_actionable") is True:
+            message = format_official_signal(analysis) or (
+                f"SINAL {direction} {analysis.get('symbol')} | score {score_text} | entrar agora")
         elif status == "EXPIRED":
             message = f"SINAL {direction} {analysis.get('symbol')} | score {score_text} | setup válido, janela de entrada já passou"
         else:
