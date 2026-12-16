@@ -6,8 +6,8 @@ class NewsShieldV2:
     Focado em proteger o Sniper da Aline contra notícias surpresa.
     """
     def __init__(self):
-        # A API Key já está em TOOLS.md: FkrvyUcxIUSUcmvH71QZOxBlLZuYeoueVTA54z1x
-        self.api_token = "FkrvyUcxIUSUcmvH71QZOxBlLZuYeoueVTA54z1x"
+        # Chave somente via ambiente (MARKETAUX_API_KEY), nunca no código.
+        self.api_token = os.getenv("MARKETAUX_API_KEY", "")
         self.base_url = "https://api.marketaux.com/v1/news/all"
 
     def get_market_sentiment(self, symbols="EURUSD,GBPUSD,USDJPY"):
@@ -40,4 +40,3 @@ class NewsShieldV2:
             
         return True, "SENTIMENT_OK"
 
-print("Auditor News Shield V2 (FinBERT Mode) carregado. 🏛️📰")
