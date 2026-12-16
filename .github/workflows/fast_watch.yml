@@ -1,0 +1,76 @@
+name: Fast Watch - Read Only
+
+on:
+  schedule:
+    - cron: '*/5 11-20 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: fast-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Guard weekday BRT window
+        id: window
+        run: |
+          python3 - <<'PY'
+          from datetime import datetime, time
+          from zoneinfo import ZoneInfo
+          now = datetime.now(ZoneInfo('America/Sao_Paulo'))
+          active = now.weekday() < 5 and time(8, 0) <= now.time().replace(tzinfo=None) <= time(17, 30)
+          with open(__import__('os').environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f'active={str(active).lower()}\n')
+          print(f'fast_watch_window_active={str(active).lower()} local_time={now.isoformat()}')
+          PY
+      - name: Checkout repository
+        if: steps.window.outputs.active == 'true'
+        uses: actions/checkout@v4
+      - name: Set up Python
+        if: steps.window.outputs.active == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run fast read-only watch
+        if: steps.window.outputs.active == 'true'
+        env:
+          ANALYSIS_ONLY: '1'
+          EXECUTION_ALLOWED: 'false'
+          EXECUTOR_ENABLED: 'false'
+          MARKET_GATEWAY_URL: https://iqoption-readonly-gateway.onrender.com
+        run: python3 scripts/fast_watch.py --output reports/fast_watch.json
+      - name: Read candidate flag
+        if: steps.window.outputs.active == 'true'
+        id: candidate
+        run: |
+          python3 - <<'PY'
+          import json, os
+          with open('reports/fast_watch.json', encoding='utf-8') as source:
+              data = json.load(source)
+          has_candidate = data.get('has_candidate') is True
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f'has_candidate={str(has_candidate).lower()}\n')
+          print(f'fast_watch_has_candidate={str(has_candidate).lower()} read_only={data.get("read_only")} execution_allowed={data.get("execution_allowed")}')
+          PY
+      - name: Trigger full read-only confirmation scan
+        if: steps.window.outputs.active == 'true' && steps.candidate.outputs.has_candidate == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run unified_readonly_scan.yml \
+            --ref main \
+            -f include_otc=false \
+            -f symbols=ALL_AVAILABLE \
+            -f otc_only=false \
+            -f fast_mode=true \
+            -f technical_test_mode=false \
+            -f sniper_mode=false \
+            -f no_score_mode=false \
+            -f market=binary
