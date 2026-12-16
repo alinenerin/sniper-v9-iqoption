@@ -16,7 +16,10 @@ class TradingCrewV16:
         "smc": ("structure_liquidity", "fused"),
         "vsa": ("volume_pressure", "fused"),
         "finbert": ("news_sentiment", "advisory"),
-        "timesfm": ("forecast", "fused"),
+        # TimesFM contributes to the score when available but has no
+        # direction vote; as an advisory specialist it must not veto an
+        # otherwise approved signal when its artifact is missing/stale.
+        "timesfm": ("forecast", "advisory"),
         "xgboost": ("probability", "fused"),
         "lse": ("institutional_context", "advisory"),
         "mem0_semantic": ("historical_context", "advisory"),
