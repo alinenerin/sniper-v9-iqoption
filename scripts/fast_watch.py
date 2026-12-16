@@ -1,0 +1,149 @@
+"""Camada rápida de vigilância (somente leitura).
+
+Leitura leve dos 10 pares sobre o snapshot quente do gateway, para detectar
+candidato e só então chamar a confirmação pesada (scan completo). Não aprova
+sinal, não executa ordem: candidato aqui é apenas gatilho de confirmação.
+
+Fail-closed: par que não passa na validação estrita existente
+(select_ready_symbols) entra como bloqueado, nunca como candidato.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.parse
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from core.candle_filters import evaluate_candle_filters  # noqa: E402
+from scripts.warm_readonly_gateway import SYMBOLS, request_json, select_ready_symbols  # noqa: E402
+
+DEFAULT_THRESHOLD = 70.0
+
+
+def _closes(candles) -> list[float]:
+    out = []
+    for c in candles or []:
+        try:
+            out.append(float(c["close"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def _momentum_direction(closes: list[float], window: int = 5) -> str | None:
+    if len(closes) <= window:
+        return None
+    delta = closes[-1] - closes[-1 - window]
+    if delta > 0:
+        return "CALL"
+    if delta < 0:
+        return "PUT"
+    return None
+
+
+def evaluate_pair(symbol: str, pair: dict, threshold: float = DEFAULT_THRESHOLD) -> dict:
+    m1_candles = (pair.get("m1") or {}).get("candles") or []
+    m5_candles = (pair.get("m5") or {}).get("candles") or []
+    filters = evaluate_candle_filters(m1_candles)
+    ema = filters["ema_cascade"]
+    m5_filters = evaluate_candle_filters(m5_candles)
+    m5_ema = m5_filters["ema_cascade"]
+    momentum = _momentum_direction(_closes(m1_candles))
+
+    direction = ema.get("direction")
+    components: dict[str, float] = {}
+    # EMA cascade M1: até 35 pontos pela força (x/4)
+    components["ema_m1"] = round(35.0 * (ema.get("strength", 0) / 4.0), 2) if direction else 0.0
+    # Direção M5 alinhada: 25
+    components["m5_aligned"] = 25.0 if direction and m5_ema.get("direction") == direction else 0.0
+    # Momentum M1 alinhado: 20
+    components["momentum"] = 20.0 if direction and momentum == direction else 0.0
+    # Filtro de candle alinhado (marubozu ou rejeição de pavio): 20
+    candle_dir = None
+    if filters["marubozu"].get("detected"):
+        candle_dir = filters["marubozu"].get("direction")
+    elif filters["wick_rejection"].get("detected"):
+        candle_dir = filters["wick_rejection"].get("direction")
+    components["candle_filter"] = 20.0 if direction and candle_dir == direction else 0.0
+
+    score = round(sum(components.values()), 2)
+    clear = bool(direction) and m5_ema.get("direction") == direction
+    return {
+        "symbol": symbol,
+        "direction": direction if clear else None,
+        "fast_score": score,
+        "components": components,
+        "ema_strength": ema.get("strength"),
+        "m5_direction": m5_ema.get("direction"),
+        "momentum_direction": momentum,
+        "candle_filter_direction": candle_dir,
+        "candidate": bool(clear and score >= threshold),
+        "threshold": threshold,
+    }
+
+
+def evaluate_snapshot(snapshot: dict, threshold: float = DEFAULT_THRESHOLD,
+                      symbols=SYMBOLS) -> dict:
+    ready, blocked = select_ready_symbols(snapshot, symbols)
+    pairs = snapshot.get("symbols") if isinstance(snapshot.get("symbols"), dict) else {}
+    results = []
+    for symbol in symbols:
+        if symbol in blocked:
+            results.append({"symbol": symbol, "candidate": False, "blocked": True,
+                            "errors": blocked[symbol], "fast_score": None,
+                            "direction": None})
+        else:
+            row = evaluate_pair(symbol, pairs.get(symbol) or {}, threshold)
+            row["blocked"] = False
+            results.append(row)
+    candidates = [r for r in results if r.get("candidate")]
+    return {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "threshold": threshold,
+        "ready_symbols": ready,
+        "candidates": candidates,
+        "has_candidate": bool(candidates),
+        "pairs": results,
+        "read_only": True,
+        "execution_allowed": False,
+    }
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Vigilância rápida somente leitura")
+    parser.add_argument("--threshold", type=float,
+                        default=float(os.getenv("FAST_WATCH_THRESHOLD", DEFAULT_THRESHOLD)))
+    parser.add_argument("--output", default="reports/fast_watch.json")
+    args = parser.parse_args(argv)
+    query = urllib.parse.urlencode({"pairs": ",".join(SYMBOLS)})
+    try:
+        request_json("/api/market/prewarm?" + query, timeout=45)
+        snapshot = request_json("/api/market/warm_snapshot?" + query, timeout=45)
+    except Exception as exc:  # fail-closed: sem dado, sem candidato
+        result = {"generated_at_utc": datetime.now(timezone.utc).isoformat(),
+                  "threshold": args.threshold, "ready_symbols": [],
+                  "candidates": [], "has_candidate": False, "pairs": [],
+                  "error": type(exc).__name__,
+                  "read_only": True, "execution_allowed": False}
+    else:
+        result = evaluate_snapshot(snapshot, args.threshold)
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps({"has_candidate": result["has_candidate"],
+                      "candidates": [c["symbol"] for c in result["candidates"]],
+                      "ready": len(result["ready_symbols"]),
+                      "read_only": True, "execution_allowed": False},
+                     ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
