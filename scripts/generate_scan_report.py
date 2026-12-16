@@ -752,6 +752,19 @@ def _analyse(market: str, symbol: str, candles: list[dict[str, Any]], observed_a
                 "closed_candle_age_seconds":forex_m5.get("closed_candle_age_seconds"),
                 "snapshot_id":bundle_snapshot_id,"read_only":True,"execution_allowed":False}
             result = _apply_direction_veto(result)
+            # Forex Supreme gates (forex book only; binary untouched).
+            try:
+                from core.forex_supreme import evaluate_forex_supreme
+                supreme = evaluate_forex_supreme(result, candles, m5_candles or [],
+                                                 at=observed_at)
+                result["forex_supreme"] = supreme
+                result["approved"] = supreme["approved"]
+                result["user_message"] = supreme["user_message"]
+            except Exception as exc:  # fail-closed: never approve on error
+                result["forex_supreme"] = {"approved": False, "decision": "AGUARDAR",
+                    "reasons": [f"FOREX_SUPREME_ERROR:{type(exc).__name__}"],
+                    "read_only": True, "execution_allowed": False}
+                result["approved"] = False
             result.update(_mode_contract(result))
             return _attach_advisory_evidence(result, symbol, candles, observed_at)
         m5_candles = m5_candles if isinstance(m5_candles, list) else []
@@ -1121,7 +1134,8 @@ def main() -> int:
         "commit": os.getenv("GITHUB_SHA"), "workflow_run_id": os.getenv("GITHUB_RUN_ID"),
         "mode": "read_only", "read_only": True,
         "execution_allowed": False, "executor_enabled": False,
-        "forex": {"status": "completed" if run_forex else "not_requested", "analyses": forex},
+        "forex": {"status": "completed" if run_forex else "not_requested", "analyses": forex,
+                  "supreme_ranking": __import__("core.forex_supreme", fromlist=["rank_forex"]).rank_forex(forex) if run_forex else None},
         "binary": {"status": "completed" if run_binary else "not_requested", "analyses": binary},
         "market_data": market_data,
         "macro_data": macro_data,
