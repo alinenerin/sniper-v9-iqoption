@@ -515,11 +515,21 @@ class IQOptionReadonly:
                 ready_symbols.append(symbol)
         all_ready = len(ready_symbols) == len(normalized)
         if not all_ready:
-            return {'ok': False, 'ready': False, 'status': state_copy.get('status', 'warming'),
+            # Partial readiness still carries the ready pairs' payloads: one
+            # stuck pair must not discard fresh data for the rest. Consumers
+            # re-validate each pair and block the missing ones explicitly;
+            # not-ready pairs are never included with invented candles.
+            partial_data = {symbol: pair_payload(symbol, assessments[symbol])
+                            for symbol in ready_symbols}
+            return {'ok': False, 'ready': False, 'partial': bool(ready_symbols),
+                    'status': state_copy.get('status', 'warming'),
                     'requested_symbols': normalized, 'ready_symbols': ready_symbols,
+                    'collected_symbols': list(ready_symbols),
+                    'symbols': partial_data, 'assets': assets, 'payouts': payouts,
                     'pair_status': pair_status, 'reason': state_copy.get('reason'),
                     'source': LIVE_STREAM_SOURCE, 'cache_policy': 'direct_live_stream_buffer',
-                    'read_only': True, 'execution_allowed': False}
+                    'observed_timestamp': now, 'read_only': True,
+                    'execution_allowed': False, 'executor_enabled': False}
         data = {symbol: pair_payload(symbol, assessments[symbol]) for symbol in normalized}
         return {'ok': True, 'ready': True, 'status': 'ready',
                 'requested_symbols': normalized, 'collected_symbols': normalized,

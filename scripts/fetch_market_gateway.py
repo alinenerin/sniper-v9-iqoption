@@ -19,7 +19,7 @@ otc_only = os.getenv('OTC_ONLY', 'false').lower() == 'true'
 max_age = min(int(os.getenv('MAX_CANDLE_AGE_SECONDS', '120')), 120)
 fast_triage = os.getenv('FAST_TRIAGE', 'false').lower() == 'true'
 use_warm_stream = os.getenv('USE_WARM_STREAM', 'false').lower() == 'true'
-warmup_timeout = max(60, min(int(os.getenv('WARMUP_TIMEOUT_SECONDS', '360')), 900))
+warmup_timeout = max(10, min(int(os.getenv('WARMUP_TIMEOUT_SECONDS', '360')), 900))
 if use_warm_stream and (otc_only or include_otc):
     raise RuntimeError('WARM_STREAM_REAL_FX_ONLY')
 REAL_SYMBOLS = ['EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'NZDUSD', 'EURGBP', 'EURJPY', 'GBPJPY']
@@ -222,29 +222,62 @@ if use_warm_stream:
         start_payload = get('/api/market/prewarm?' + warm_pairs_query,
                             timeout=FETCH_TIMEOUT_SECONDS, attempts=1)
         print(f"warmup_start status={start_payload.get('status')} symbols={len(start_payload.get('symbols') or [])}")
+        from scripts.warm_readonly_gateway import partial_ready_threshold, select_ready_symbols
         deadline = time.monotonic() + warmup_timeout
         warm_payload = None
+        warm_ready = []
+        warm_blocked = {}
         next_log = time.monotonic()
+        # Partial readiness: one stuck pair must not discard the fresh pairs.
+        # Proceed early once at least half the requested universe is valid and
+        # progress has stalled; at the deadline proceed with any valid pair.
+        partial_threshold = partial_ready_threshold(len(symbols))
+        stall_seconds = max(1, min(int(os.getenv('WARMUP_STALL_SECONDS', '90')), 300))
+        best_ready_count = -1
+        last_progress = time.monotonic()
+        last_candidate = None
         while time.monotonic() < deadline:
             candidate = get('/api/market/warm_snapshot?' + warm_pairs_query,
                             timeout=FETCH_TIMEOUT_SECONDS, attempts=1)
-            if candidate.get('ready') is True and candidate.get('ok') is True:
-                from scripts.warm_readonly_gateway import validate_ready
-                valid_warm_snapshot, readiness_errors = validate_ready(candidate)
-                if not valid_warm_snapshot:
-                    raise RuntimeError('WARM_SNAPSHOT_VALIDATION_FAILED:' + ';'.join(readiness_errors[:12]))
-                warm_payload = candidate
-                break
+            last_candidate = candidate
             status = candidate.get('status')
             if status in ('blocked', 'busy', 'failed', 'disconnected'):
                 raise RuntimeError(candidate.get('reason') or f'WARM_CACHE_{str(status).upper()}')
+            ready_now, blocked_now = select_ready_symbols(candidate, symbols)
+            if len(ready_now) > best_ready_count:
+                best_ready_count = len(ready_now)
+                last_progress = time.monotonic()
+            missing = [s for s in symbols if s not in ready_now]
+            if len(ready_now) == len(symbols):
+                warm_payload, warm_ready, warm_blocked = candidate, ready_now, blocked_now
+                break
+            if (len(ready_now) >= partial_threshold
+                    and time.monotonic() - last_progress >= stall_seconds):
+                print(f"warmup_partial_proceed ready={len(ready_now)}/{len(symbols)} "
+                      f"missing={missing} stall_seconds={stall_seconds}")
+                warm_payload, warm_ready, warm_blocked = candidate, ready_now, blocked_now
+                break
             if time.monotonic() >= next_log:
-                print(f"warmup_wait status={status} ready={len(candidate.get('ready_symbols') or [])}/{len(symbols)}")
+                print(f"warmup_wait status={status} ready={len(ready_now)}/{len(symbols)} missing={missing}")
                 next_log = time.monotonic() + 30
             time.sleep(3)
+        if warm_payload is None and last_candidate is not None:
+            ready_now, blocked_now = select_ready_symbols(last_candidate, symbols)
+            if ready_now:
+                missing = [s for s in symbols if s not in ready_now]
+                print(f"warmup_partial_deadline ready={len(ready_now)}/{len(symbols)} missing={missing}")
+                warm_payload, warm_ready, warm_blocked = last_candidate, ready_now, blocked_now
         if warm_payload is None:
             raise TimeoutError('WARM_CACHE_READINESS_TIMEOUT')
         for symbol in symbols:
+            if symbol not in warm_ready:
+                detail = ';'.join((warm_blocked.get(symbol) or [])[:4])
+                errors[f'warm:{symbol}'] = f'WARM_PAIR_NOT_READY:{symbol}' + (f':{detail}' if detail else '')
+                collected[symbol]['m1'] = {'candles': [], 'source': 'WARM_PAIR_NOT_READY',
+                                           'cache_used': True, 'read_only': True}
+                collected[symbol]['m5'] = {'candles': [], 'source': 'WARM_PAIR_NOT_READY',
+                                           'cache_used': True, 'read_only': True}
+                continue
             pair_data = (warm_payload.get('symbols') or {}).get(symbol)
             if not isinstance(pair_data, dict):
                 errors[f'warm:{symbol}'] = 'WARM_SNAPSHOT_PAIR_MISSING'
@@ -272,7 +305,9 @@ if use_warm_stream:
         batch_diagnostics.append({
             'symbols': list(symbols),
             'elapsed_seconds': round(time.perf_counter() - started, 3),
-            'returned_symbols': list(warm_payload.get('collected_symbols') or []),
+            'returned_symbols': list(warm_ready),
+            'partial': len(warm_ready) < len(symbols),
+            'missing_symbols': [s for s in symbols if s not in warm_ready],
             'lane': 'fast_direct_live_stream_warm_cache',
             'cache_used': True,
             'read_only': True,
@@ -486,7 +521,9 @@ for symbol, item in collected.items():
     pair_errors.extend(single_validation.get('errors') or [])
     if pair_errors:
         related_errors = [str(value) for key, value in errors.items() if symbol in key]
-        if any('TIMEOUT' in value for value in related_errors):
+        if any(value.startswith('WARM_PAIR_NOT_READY') for value in related_errors):
+            reason = 'WARM_PAIR_NOT_READY'
+        elif any('TIMEOUT' in value for value in related_errors):
             reason = 'TIMEOUT'
         elif any('CACHE_USED' in value for value in related_errors):
             reason = 'GATEWAY_CACHE_USED'
@@ -539,16 +576,21 @@ freshness_validation = validate_snapshot_freshness(
 # Payout is current binary metadata and must travel with the same scan snapshot.
 payouts = {symbol: {'ok': True, 'symbol': symbol, 'payout': values.get('binary') or values.get('turbo'), 'source': 'IQ_OPTION_DIRECT_SNAPSHOT', 'read_only': True}
            for symbol, values in batch_payouts.items() if values.get('binary') is not None or values.get('turbo') is not None}
-for payout_attempt in range(1, 2):
-    missing = [s for s in symbols if not (payouts.get(s) or {}).get('ok') or (payouts.get(s) or {}).get('payout') is None]
-    if not missing:
-        break
-    for symbol in missing:
-        try:
-            payout = get('/api/market/payout?' + urllib.parse.urlencode({'symbol': symbol, 'instrument': 'binary'}), timeout=FETCH_TIMEOUT_SECONDS)
-            payouts[symbol] = payout
-        except Exception as exc:
-            payouts[symbol] = {'ok': False, 'reason': f'{failure_reason(exc)}:{type(exc).__name__}', 'read_only': True}
+# Payout is advisory metadata for real FX: one short attempt, never retries
+# that stall the collection. Failure means payout unknown, not a blocked scan
+# (unless REQUIRE_PAYOUT/OTC below explicitly requires it).
+payout_required_env = os.getenv('REQUIRE_PAYOUT', 'false').lower() == 'true'
+missing = [s for s in symbols
+           if (s in fresh or str(s).upper().endswith('-OTC') or payout_required_env)
+           and (not (payouts.get(s) or {}).get('ok') or (payouts.get(s) or {}).get('payout') is None)]
+for symbol in missing:
+    try:
+        payout = get('/api/market/payout?' + urllib.parse.urlencode({'symbol': symbol, 'instrument': 'binary'}),
+                     timeout=min(FETCH_TIMEOUT_SECONDS, 10), attempts=1)
+        payouts[symbol] = payout
+    except Exception as exc:
+        payouts[symbol] = {'ok': False, 'reason': f'{failure_reason(exc)}:{type(exc).__name__}',
+                           'payout': None, 'read_only': True}
 payout_required = [s for s in symbols if str(s).upper().endswith('-OTC') or os.getenv('REQUIRE_PAYOUT', 'false').lower() == 'true']
 missing_payout = [s for s in payout_required if not (payouts.get(s) or {}).get('ok') or (payouts.get(s) or {}).get('payout') is None]
 for symbol in missing_payout:
