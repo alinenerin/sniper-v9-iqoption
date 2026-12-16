@@ -12,7 +12,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 base = os.getenv("MARKET_GATEWAY_URL", "https://iqoption-readonly-gateway.onrender.com").rstrip("/")
 from scripts.symbol_selection import resolve_symbols
-symbols = resolve_symbols(os.getenv("SYMBOLS", "EURUSD GBPUSD USDJPY"),
+from scripts.warm_final_timing import build_warm_timing
+from market_universes import REAL_SYMBOLS
+raw_symbols = os.getenv("SYMBOLS", "").strip() or " ".join(REAL_SYMBOLS)
+symbols = resolve_symbols(raw_symbols,
                           otc_only=os.getenv("OTC_ONLY", "false").lower() == "true",
                           include_otc=os.getenv("INCLUDE_OTC", "false").lower() == "true")
 M5_INTERVAL_SECONDS = 300
@@ -53,6 +56,32 @@ def valid_timestamp_rows(rows):
 def iso(ts):
     return datetime.fromtimestamp(float(ts), timezone.utc).isoformat() if ts is not None else None
 
+
+if os.getenv("FINAL_TIMING_LIVE_BUFFER", "false").lower() == "true":
+    query = urllib.parse.urlencode({"pairs": ",".join(symbols)})
+    try:
+        with urllib.request.urlopen(base + "/api/market/warm_snapshot?" + query, timeout=15) as response:
+            snapshot = json.load(response)
+        out = build_warm_timing(snapshot, symbols)
+    except Exception as exc:
+        # Never turn a failed read into an apparently current signal.
+        observed = time.time()
+        out["fetch_mode"] = "validated_existing_live_stream_snapshot"
+        out["symbols"] = {symbol: {
+            "status": "blocked",
+            "m1": {"candles": [], "status": "blocked", "reason": f"WARM_SNAPSHOT_FETCH_FAILED:{type(exc).__name__}", "read_only": True},
+            "m5": {"candles": [], "status": "blocked", "reason": f"WARM_SNAPSHOT_FETCH_FAILED:{type(exc).__name__}", "read_only": True},
+        } for symbol in symbols}
+        out["validation"] = {"ok": False, "errors": [f"WARM_SNAPSHOT_FETCH_FAILED:{type(exc).__name__}"], "symbols": symbols}
+        out["observed_timestamp"] = observed
+        out["observed_at_utc"] = iso(observed)
+    Path("reports").mkdir(exist_ok=True)
+    Path("reports/final_timing.json").write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n")
+    print(json.dumps({s: {"status": v["status"],
+                          "m1_age_seconds": (v.get("m1") or {}).get("closed_candle_age_seconds"),
+                          "m5_age_seconds": (v.get("m5") or {}).get("closed_candle_age_seconds")}
+                      for s, v in out["symbols"].items()}))
+    raise SystemExit(0)
 
 for symbol in symbols:
     # M1 keeps its existing fail-fast contract: its timing is required to
