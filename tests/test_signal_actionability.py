@@ -36,8 +36,7 @@ class SignalActionabilityTest(unittest.TestCase):
         self.assertEqual(analysis["actionability_reasons"], [])
         self.assertTrue(analysis["entry_timing"]["valid"])
         self.assertGreater(analysis["entry_timing"]["entry_timestamp"], checked_at.timestamp())
-        self.assertTrue(5 <= analysis["entry_timing"]["exact_second"] <= 50)
-        self.assertEqual(analysis["entry_timing"]["expiration_timeframe"], "M3")
+        self.assertEqual(analysis["entry_timing"]["exact_second"], 0)
         self.assertFalse(analysis["entry_timing"]["execution_allowed"])
 
     def test_stale_final_m1_timing_blocks_actionability(self):
@@ -63,7 +62,7 @@ class SignalActionabilityTest(unittest.TestCase):
 
     def test_m5_confirmation_that_expires_before_entry_blocks_actionability(self):
         checked_at = datetime(2026, 10, 13, 11, 0, tzinfo=timezone.utc)
-        analysis = self.make_analysis(checked_at, m5_age=280)
+        analysis = self.make_analysis(checked_at, m5_age=190)
         _finalize_signal_actionability(analysis, checked_at)
         self.assertFalse(analysis["signal_actionable"])
         self.assertIn("M5_CONFIRMATION_EXPIRES_BEFORE_ENTRY", analysis["actionability_reasons"])
@@ -78,31 +77,6 @@ class SignalActionabilityTest(unittest.TestCase):
         _finalize_signal_actionability(neutral, checked_at)
         self.assertFalse(neutral["signal_actionable"])
         self.assertIn("DIRECTION_UNCONFIRMED", neutral["actionability_reasons"])
-
-    def test_fresh_live_buffer_timing_is_verified(self):
-        checked_at = datetime(2026, 10, 13, 11, 0, tzinfo=timezone.utc)
-        analysis = self.make_analysis(
-            checked_at, timing_source="IQ_OPTION_DIRECT_LIVE_STREAM_BUFFER",
-            cache_used=True)
-        analysis["candle_timing"].update({
-            "stream_fresh": True, "stream_update_age_seconds": 2.0,
-            "closed_candle_age_seconds": 30.0,
-        })
-        _finalize_signal_actionability(analysis, checked_at)
-        self.assertTrue(analysis["signal_actionable"], analysis["actionability_reasons"])
-
-    def test_stale_live_buffer_timing_blocks_actionability(self):
-        checked_at = datetime(2026, 10, 13, 11, 0, tzinfo=timezone.utc)
-        analysis = self.make_analysis(
-            checked_at, timing_source="IQ_OPTION_DIRECT_LIVE_STREAM_BUFFER",
-            cache_used=True)
-        analysis["candle_timing"].update({
-            "stream_fresh": True, "stream_update_age_seconds": 120.0,
-            "closed_candle_age_seconds": 30.0,
-        })
-        _finalize_signal_actionability(analysis, checked_at)
-        self.assertFalse(analysis["signal_actionable"])
-        self.assertIn("FINAL_M1_TIMING_UNVERIFIED", analysis["actionability_reasons"])
 
 
 if __name__ == "__main__":

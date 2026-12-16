@@ -131,10 +131,8 @@ def classify_early_timing(analysis: dict[str, Any], emitted_epoch: float) -> tup
     ))
     if expired or (entry_epoch is not None and entry_epoch <= emitted_epoch):
         return "TOO_LATE", False
-    exact_second = entry.get("exact_second")
     if (analysis.get("signal_actionable") is True and entry.get("valid") is True
-            and entry_epoch is not None and isinstance(exact_second, int)
-            and not isinstance(exact_second, bool) and 0 <= exact_second <= 59):
+            and entry_epoch is not None and entry.get("exact_second") == 0):
         return "ENTER_NOW", True
     return "UNKNOWN", False
 
@@ -193,7 +191,7 @@ def emit_approved_signal(analysis: dict[str, Any], *, reports_dir: str | Path = 
         "entry_timestamp": entry.get("entry_timestamp"),
         "entry_at_utc": entry.get("entry_at_utc"),
         "entry_exact_second": entry.get("exact_second"),
-        "entry_semantics": "ENTER_AT_CALCULATED_SECOND_IN_FORMATION_CANDLE",
+        "entry_semantics": "ENTER_AT_NEXT_VALID_M1_BOUNDARY",
         "expiry_timeframe": "M3",
         "expiry_duration_seconds": 180,
         "expiry_timestamp": entry.get("expiry_timestamp"),

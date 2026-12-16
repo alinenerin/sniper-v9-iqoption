@@ -561,7 +561,8 @@ jobs:
                   timing=item.get('entry_timing') or {}
                   if item.get('approved') is not True: errors.append(f'{book_name}:{item.get("symbol")}:actionable_without_approval')
                   if timing.get('valid') is not True or timing.get('execution_allowed') is not False: errors.append(f'{book_name}:{item.get("symbol")}:actionable_without_valid_timing')
-                  if not timing.get('entry_timestamp') or not timing.get('exact_second') == 0: errors.append(f'{book_name}:{item.get("symbol")}:actionable_without_exact_entry')
+                  exact_second = timing.get('exact_second')
+                  if not timing.get('entry_timestamp') or not isinstance(exact_second, int) or isinstance(exact_second, bool) or not 0 <= exact_second <= 59: errors.append(f'{book_name}:{item.get("symbol")}:actionable_without_exact_entry')
                   if item.get('actionability_reasons'): errors.append(f'{book_name}:{item.get("symbol")}:actionable_with_vetoes')
           finbert_path=Path('reports/finbert_inference.json')
           if finbert_path.exists():
@@ -638,46 +639,8 @@ jobs:
           REQUEST_ISSUE: ${{ github.event.inputs.request_issue }}
         shell: bash
         run: |
-          python - <<'PY'
-          import json, os
-          from pathlib import Path
-          p = Path('reports/latest_scan.json')
-          lines = ['## Resultado do Scan (somente leitura)', '']
-          if not p.exists():
-              lines += ['**Status:** falhou antes de gerar o relatório.', '', 'Consulte os logs desta execução para identificar a etapa que falhou.']
-          else:
-              try:
-                  r = json.loads(p.read_text())
-                  lines += [
-                      f"**Modo:** {r.get('mode', 'desconhecido')}",
-                      f"**Execução de operações:** permitida = {r.get('execution_allowed', 'desconhecido')}",
-                      f"**Data UTC:** {r.get('timestamp_utc', 'não informada')}",
-                      ''
-                  ]
-                  for book_name in ('binary', 'forex'):
-                      book = r.get(book_name) or {}
-                      analyses = book.get('analyses') or []
-                      lines += [f"### {book_name.upper()} — {book.get('status', 'sem status')}", f"Pares no relatório: {len(analyses)}", '']
-                      if analyses:
-                          lines += ['| Par | Estado da análise | Motivos de bloqueio/erro |', '|---|---|---|']
-                          for item in analyses:
-                              reasons = item.get('actionability_reasons') or item.get('vetoes') or []
-                              components = item.get('components') or {}
-                              failed = [f"{k}: {v.get('reason', v.get('status', 'erro'))}" for k,v in components.items() if isinstance(v,dict) and v.get('status') in ('blocked','error','insufficient-data','unavailable')]
-                              reasons = list(dict.fromkeys([str(x) for x in reasons] + failed))
-                              state = item.get('status', 'sem status')
-                              lines.append(f"| {item.get('symbol','?')} | {state} | {'; '.join(reasons) or '—'} |")
-                          lines.append('')
-                  modules = Path('reports/module-logs/module_status.json')
-                  if modules.exists():
-                      m = json.loads(modules.read_text())
-                      failed = m.get('failed_modules') or []
-                      lines += ['### Módulos de análise', f"Falhas: {', '.join(failed) if failed else 'nenhuma registrada'}", '']
-                  lines += ['**Segurança:** relatório somente leitura; nenhum comando de operação foi habilitado.']
-              except Exception as e:
-                  lines += [f"Não foi possível interpretar o relatório: {type(e).__name__}: {e}"]
-          lines += ['', f"Execução: https://github.com/{os.environ.get('GITHUB_REPOSITORY','')}/actions/runs/{os.environ.get('GITHUB_RUN_ID','')}"]
-          Path(os.environ['RUNNER_TEMP'], 'scan-comment.md').write_text('\n'.join(lines))
-          PY
+          python scripts/scan_issue_summary.py reports/latest_scan.json \
+            --run-url "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --output "$RUNNER_TEMP/scan-comment.md"
           gh api "repos/$GITHUB_REPOSITORY/issues/$REQUEST_ISSUE/comments" -f body="$(cat "$RUNNER_TEMP/scan-comment.md")"
 

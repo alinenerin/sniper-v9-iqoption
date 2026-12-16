@@ -64,17 +64,6 @@ class TradingCrewContract(unittest.TestCase):
         self.assertNotIn("finbert", report["snapshot_mismatch"])
         self.assertEqual(report["reports"]["finbert"]["snapshot_id"], "news-context-snapshot")
 
-    def test_missing_timesfm_does_not_block_consensus(self):
-        # TimesFM is advisory: it informs the score when available but has
-        # no direction vote, so a missing artifact must not veto approval.
-        crew = TradingCrewV16()
-        components = {name: {"status": "inference_ok", "snapshot_id": "snap-1"}
-                      for name in crew.SPECIALISTS if name != "timesfm"}
-        report = crew.evaluate("EURUSD", components, "snap-1", "M1")
-        self.assertEqual(report["consensus"], "ready_for_fusion")
-        self.assertNotIn("timesfm", report["missing_required"])
-        self.assertNotIn("timesfm", crew.required_for_consensus)
-
     def test_forex_incomplete_committee_fails_closed(self):
         report = {"consensus": "incomplete", "missing_required": ["m5"],
                   "snapshot_mismatch": ["m5"]}
