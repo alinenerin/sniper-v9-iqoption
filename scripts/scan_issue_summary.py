@@ -87,6 +87,92 @@ def _filters_text(item: dict[str, Any]) -> str:
     return " · ".join(parts)
 
 
+def _num_text(value: Any, digits: int = 5) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{float(value):.{digits}f}".rstrip("0").rstrip(".") or "0"
+    return "indisponível"
+
+
+def _forex_detail_lines(book: dict[str, Any],
+                        analyses: list[dict[str, Any]]) -> list[str]:
+    """Forex Supreme detail: ranking, decision, gates, plan, weekly.
+
+    Presentation only, from fields the report already carries
+    (``forex.supreme_ranking`` and per-analysis ``forex_supreme``).
+    Absent fields are shown as unavailable, never invented.
+    """
+    lines: list[str] = []
+    ranking_block = book.get("supreme_ranking") if isinstance(book, dict) else None
+    ranking = ranking_block.get("ranking") if isinstance(ranking_block, dict) else None
+    if isinstance(ranking, list) and ranking:
+        lines += ["**Ranking Forex Supreme (4 pares principais):**", "",
+                  "| Par | Score | Direção | Decisão |", "|---|---:|---|---|"]
+        for row in ranking:
+            if not isinstance(row, dict):
+                continue
+            lines.append(
+                f"| {row.get('symbol', '?')} | {_score_text(row.get('score'))} | "
+                f"{row.get('direction') or '—'} | {row.get('decision') or 'indisponível'} |")
+        lines.append("")
+        best = ranking_block.get("best_setup") if isinstance(ranking_block, dict) else None
+        lines += [f"**Melhor setup Forex:** {best or 'nenhum aprovado'}", ""]
+
+    for item in analyses:
+        supreme = item.get("forex_supreme")
+        if not isinstance(supreme, dict):
+            continue
+        symbol = item.get("symbol", "?")
+        decision = supreme.get("decision") or "indisponível"
+        direction = supreme.get("direction") or "—"
+        lines.append(f"**Forex Supreme — {symbol}: {decision}** "
+                     f"(direção {direction}, score {_score_text(supreme.get('score'))} "
+                     f"/ mínimo {_num_text(supreme.get('score_minimum'), 1)})")
+        gates = supreme.get("gates")
+        if isinstance(gates, dict) and gates:
+            for name, gate in gates.items():
+                if not isinstance(gate, dict):
+                    continue
+                if gate.get("passed") is True:
+                    lines.append(f"- gate {name}: aprovado")
+                else:
+                    reason = gate.get("reason") or "motivo indisponível"
+                    lines.append(f"- gate {name}: reprovado ({reason})")
+        else:
+            reasons = supreme.get("reasons")
+            detail = "; ".join(str(r) for r in reasons) if isinstance(reasons, list) and reasons \
+                else "indisponível"
+            lines.append(f"- gates: indisponível ({detail})")
+        plan = supreme.get("plan") if supreme.get("approved") is True else None
+        if isinstance(plan, dict):
+            lines.append(
+                "- plano: entrada "
+                f"{_num_text(plan.get('entry_reference'))} · stop "
+                f"{_num_text(plan.get('stop'))} ({_num_text(plan.get('stop_pips'), 1)} pips) · "
+                f"TP1 {_num_text(plan.get('tp1'))} ({_num_text(plan.get('tp1_pips'), 1)} pips · "
+                f"{_num_text(plan.get('tp1_r'), 2)}R) · TP2 {_num_text(plan.get('tp2'))} "
+                f"({_num_text(plan.get('tp2_pips'), 1)} pips · {_num_text(plan.get('tp2_r'), 2)}R) · "
+                f"breakeven: {plan.get('breakeven_rule') or 'indisponível'} · "
+                f"risco {_num_text(plan.get('risk_pct'), 2)}% "
+                f"(US$ {_num_text(plan.get('risk_amount'), 2)}) · "
+                f"lote {_num_text(plan.get('lots'), 3)} · "
+                f"pip {_num_text(plan.get('pip_size'), 4)}")
+        weekly = supreme.get("weekly")
+        if isinstance(weekly, dict):
+            lines.append(
+                "- gestão semanal: "
+                f"{'permitido' if weekly.get('allowed') is True else 'bloqueado'} · "
+                f"operações hoje {_num_text(weekly.get('trades_today'), 0)} · "
+                f"na semana {_num_text(weekly.get('trades_week'), 0)} · "
+                f"perdas na semana {_num_text(weekly.get('losses_week'), 0)} · "
+                "zero Gale")
+        if supreme.get("approved") is True:
+            message = str(supreme.get("user_message") or item.get("user_message") or "").strip()
+            if message:
+                lines += ["", message]
+        lines.append("")
+    return lines
+
+
 def build_issue_summary(report: dict[str, Any] | None,
                         run_url: str | None = None) -> str:
     """Return the markdown issue comment for a scan report (never raises)."""
@@ -146,6 +232,8 @@ def build_issue_summary(report: dict[str, Any] | None,
             for item, text in filtered:
                 lines.append(f"- **{item.get('symbol', '?')}**: filtros: {text}")
             lines.append("")
+        if book_name == "forex":
+            lines += _forex_detail_lines(book, analyses)
 
     lines.append("**Segurança:** relatório somente leitura; nenhum comando de operação foi habilitado.")
     if run_url:
