@@ -1,18 +1,33 @@
 # Binary Quant X — dependências pesadas, somente GitHub Actions sob demanda
+# Faixas fixadas para Python 3.11 (versão do workflow): teto evita que uma
+# release nova quebre o scan sozinha; piso garante API moderna conhecida.
 -r requirements.txt
 
-# Anomaly Shield
-Darts>=0.30,<1.0
+# Anomaly Shield (Darts)
+# 0.41 trocou o pacote u8darts->darts; 0.48.1 é a atual conhecida.
+Darts>=0.41,<0.49
 
-# Forecasting advisory
-# TimesFM 2.5 backend; torch é instalado explicitamente para evitar fallback silencioso
-timesfm>=1.3.0
+# Forecasting advisory — TimesFM
+# TimesFM 2.5 backend; pacote 2.x carrega o checkpoint 2.5, teto <3 evita
+# quebra de API e os pesos não-comerciais do TimesFM 3.0; extra [torch]
+# garante o backend PyTorch sem fallback silencioso.
+timesfm[torch]>=2.0,<3.0
 
-# Sentiment advisory (FinBERT)
-torch>=2.2
-transformers>=4.40
-sentencepiece>=0.2
+# Forecasting advisory — Chronos-2 (Amazon, Apache-2.0, consultivo/sombra)
+# Pacote 2.x traz Chronos2Pipeline (amazon/chronos-2, ~120M, CPU).
+chronos-forecasting>=2.0,<3.0
+
+# Classificação (XGBoost) — antes instalado solto no workflow
+# xgboost>=3.3 exige Python 3.12; teto <3.3 mantém compatível com 3.11.
+xgboost>=3.0,<3.3
+scikit-learn>=1.5,<2.0
+
+# Sentiment advisory (FinBERT + sombra) e runtime de modelos
+# torch: faixa CPU-compatível com timesfm[torch]/chronos em Python 3.11.
+torch>=2.2,<2.10
+transformers>=4.40,<5.0
+sentencepiece>=0.2,<1.0
 
 # Scientific/runtime support
-accelerate>=0.30
-safetensors>=0.4
+accelerate>=0.30,<2.0
+safetensors>=0.4,<1.0

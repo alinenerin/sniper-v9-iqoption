@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from scripts.symbol_selection import resolve_requested_symbols
+from scripts.finbert_shadow import SHADOW_MODEL, compare_shadow, shadow_unavailable
 
 MARKET_PATH = Path("reports/market_data.json")
 try:
@@ -280,6 +281,50 @@ for symbol in SYMBOLS:
             "execution_allowed": False,
         }
 
+# --- Sombra: modelo alternativo MIT, só medição de concordância. ---
+# Não afeta labels/status/exit code do modelo principal. Carregamento
+# preguiçoso: só tenta se houver manchetes classificadas; qualquer
+# falha vira shadow_status=unavailable com motivo.
+shadow_status = "unavailable"
+shadow_reason = "NO_PRIMARY_LABELS"
+try:
+    texts_by_symbol = {
+        symbol: [item["text"] for item in (results[symbol].get("labels") or [])
+                 if item.get("text")]
+        for symbol in SYMBOLS
+    }
+    if pipeline is None:
+        shadow_reason = "TRANSFORMERS_UNAVAILABLE"
+    elif any(texts_by_symbol.values()):
+        shadow_classifier = pipeline(
+            "text-classification",
+            model=SHADOW_MODEL,
+            tokenizer=SHADOW_MODEL,
+            top_k=None,
+        )
+        for symbol in SYMBOLS:
+            primary_labels = results[symbol].get("labels") or []
+            shadow_labels = []
+            for text in texts_by_symbol[symbol]:
+                predictions = shadow_classifier(text[:2000])[0]
+                best = max(predictions, key=lambda item: item["score"])
+                shadow_labels.append({
+                    "label": best["label"],
+                    "score": round(float(best["score"]), 6),
+                    "text": text,
+                })
+            results[symbol]["shadow_comparison"] = compare_shadow(
+                primary_labels, shadow_labels)
+        shadow_status = "ok"
+        shadow_reason = None
+except Exception as exc:  # sombra nunca derruba o principal
+    shadow_status = "unavailable"
+    shadow_reason = f"{type(exc).__name__}: {exc}"
+
+for symbol in SYMBOLS:
+    if "shadow_comparison" not in results[symbol]:
+        results[symbol]["shadow_comparison"] = shadow_unavailable(shadow_reason)
+
 if INCLUDE_OTC:
     for base in SYMBOLS:
         otc = base + "-OTC"
@@ -293,6 +338,7 @@ if INCLUDE_OTC:
             "model": source.get("model", "ProsusAI/finbert"),
             "articles": source.get("articles", 0),
             "labels": source.get("labels", []),
+            "shadow_comparison": source.get("shadow_comparison"),
             "role": "auxiliary_only",
             "mapping": "base_pair_sentiment_context_only",
             "direct_otc_causation": False,
@@ -312,6 +358,9 @@ Path("reports/finbert_inference.json").write_text(
             "provider": "GDELT+Finnhub",
             "fetch_diagnostics": FETCH_DIAGNOSTICS,
             "fetch_error": fetch_error,
+            "shadow_status": shadow_status,
+            "shadow_model": SHADOW_MODEL,
+            "shadow_reason": shadow_reason,
             "components": results,
             "read_only": True,
             "execution_allowed": False,
