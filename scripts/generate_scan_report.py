@@ -110,6 +110,40 @@ def _candles(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _attach_advisory_evidence(analysis: dict[str, Any], symbol: str,
+                              candles: list[dict[str, Any]],
+                              observed_at: datetime) -> dict[str, Any]:
+    """Attach legacy advisory evidence (candle filters + calendar).
+
+    Measured evidence only, ported from Aline's old repositories: it never
+    changes approval, vetoes, score, or actionability. Payout is unknown
+    at this point (it lives in the gateway snapshot, enriched in main);
+    the economic calendar has no event feed wired yet, so it reports
+    ``calendar_unavailable`` explicitly.
+    """
+    try:
+        from core.candle_filters import evaluate_candle_filters
+        analysis["candle_filters"] = evaluate_candle_filters(candles)
+    except Exception as exc:  # advisory evidence must never break the report
+        analysis["candle_filters"] = {
+            "status": "unavailable", "reason": type(exc).__name__,
+            "advisory": True, "affects_approval": False,
+            "read_only": True, "execution_allowed": False,
+        }
+    try:
+        from core.economic_calendar import evaluate_calendar_risk
+        analysis["economic_calendar"] = evaluate_calendar_risk(
+            None, symbol, at=observed_at)
+    except Exception as exc:
+        analysis["economic_calendar"] = {
+            "status": "calendar_unavailable", "reason": type(exc).__name__,
+            "in_risk_window": None, "advisory": True,
+            "affects_approval": False, "read_only": True,
+            "execution_allowed": False,
+        }
+    return analysis
+
+
 def _blocked_components(reason: str) -> dict[str, dict[str, str]]:
     names = ("timesfm", "xgboost", "finbert", "darts", "smc", "vsa",
              "liquidity", "probability_engine", "mem0_semantic",
@@ -685,7 +719,7 @@ def _analyse(market: str, symbol: str, candles: list[dict[str, Any]], observed_a
                 "reason": "M1_DATA_MISSING", "received_candles": len(m5_candles or []),
                 "execution_allowed": False, "read_only": True,
             }
-        return blocked_result
+        return _attach_advisory_evidence(blocked_result, symbol, candles, observed_at)
 
     # Heavy engines are imported only for a payload that actually contains
     # candles.  This keeps blocked-data reporting independent of optional ML
@@ -719,7 +753,7 @@ def _analyse(market: str, symbol: str, candles: list[dict[str, Any]], observed_a
                 "snapshot_id":bundle_snapshot_id,"read_only":True,"execution_allowed":False}
             result = _apply_direction_veto(result)
             result.update(_mode_contract(result))
-            return result
+            return _attach_advisory_evidence(result, symbol, candles, observed_at)
         m5_candles = m5_candles if isinstance(m5_candles, list) else []
         # The global immutable market_data.json snapshot is the common identity
         # used by Darts/XGBoost/TimesFM artifacts and the M1+M5 decision. A
@@ -879,7 +913,7 @@ def _analyse(market: str, symbol: str, candles: list[dict[str, Any]], observed_a
             direction = result.get("direction_calculated")
             result["shadow_policy"] = _shadow_policy(market, result.get("score"), direction, candles)
         result.update(_mode_contract(result))
-        return result
+        return _attach_advisory_evidence(result, symbol, candles, observed_at)
     except Exception as exc:
         reason = "ANALYSIS_ERROR:" + type(exc).__name__
         error_result = {"market": market, "symbol": symbol, "status": "blocked",
@@ -891,7 +925,7 @@ def _analyse(market: str, symbol: str, candles: list[dict[str, Any]], observed_a
                 "timeframe": "M5", "status": "blocked", "confirmed": False,
                 "reason": reason, "execution_allowed": False, "read_only": True,
             }
-        return error_result
+        return _attach_advisory_evidence(error_result, symbol, candles, observed_at)
 
 
 def _analyse_with_fetch_status(market: str, symbol: str, symbol_data: dict[str, Any],
@@ -1023,6 +1057,22 @@ def main() -> int:
                 )
         if run_otc:
             append_otc(symbol + "-OTC")
+
+    # Enrich advisory candle filters with the gateway payout snapshot when
+    # available (unknown payout stays None and never blocks anything).
+    payouts = market_data.get("payouts") if isinstance(market_data, dict) else None
+    if isinstance(payouts, dict) and payouts:
+        try:
+            from core.candle_filters import payout_ok as _payout_ok
+            for analysis in forex + binary:
+                entry = payouts.get(str(analysis.get("symbol") or ""))
+                value = entry.get("payout") if isinstance(entry, dict) else entry
+                filters = analysis.get("candle_filters")
+                if isinstance(filters, dict) and value is not None:
+                    filters["payout"] = _numeric(value)
+                    filters["payout_ok"] = _payout_ok(value)
+        except Exception:
+            pass  # advisory enrichment must never break the report
 
     # Finalize actionability only after every pair and specialist has completed.
     # Engine approval remains visible, while stale M1/M5 timing cannot be shown

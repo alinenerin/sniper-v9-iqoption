@@ -64,6 +64,29 @@ def _reasons(item: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(reasons))
 
 
+def _filters_text(item: dict[str, Any]) -> str:
+    """One short advisory line, only when a candle filter actually fired."""
+    filters = item.get("candle_filters")
+    if not isinstance(filters, dict):
+        return ""
+    parts: list[str] = []
+    marubozu = filters.get("marubozu") if isinstance(filters.get("marubozu"), dict) else {}
+    if marubozu.get("detected") is True and marubozu.get("direction") in {"CALL", "PUT"}:
+        parts.append(f"marubozu {marubozu['direction']}")
+    wick = filters.get("wick_rejection") if isinstance(filters.get("wick_rejection"), dict) else {}
+    if wick.get("detected") is True and wick.get("direction") in {"CALL", "PUT"}:
+        parts.append(f"pavio rejeição {wick['direction']}")
+    cascade = filters.get("ema_cascade") if isinstance(filters.get("ema_cascade"), dict) else {}
+    if cascade.get("aligned") is True and cascade.get("direction") in {"CALL", "PUT"}:
+        parts.append(f"EMA {cascade.get('strength')}/{cascade.get('max_strength')} {cascade['direction']}")
+    if filters.get("payout_ok") is False:
+        parts.append("payout <80%")
+    calendar = item.get("economic_calendar")
+    if isinstance(calendar, dict) and calendar.get("in_risk_window") is True:
+        parts.append("janela de notícia HIGH (consultivo)")
+    return " · ".join(parts)
+
+
 def build_issue_summary(report: dict[str, Any] | None,
                         run_url: str | None = None) -> str:
     """Return the markdown issue comment for a scan report (never raises)."""
@@ -115,6 +138,13 @@ def build_issue_summary(report: dict[str, Any] | None,
             lines.append("**Motivos por par:**")
             for item, reasons in blocked:
                 lines.append(f"- **{item.get('symbol', '?')}**: {'; '.join(reasons)}")
+            lines.append("")
+        filtered = [(item, _filters_text(item)) for item in analyses]
+        filtered = [(item, text) for item, text in filtered if text]
+        if filtered:
+            lines.append("**Filtros consultivos (não afetam aprovação):**")
+            for item, text in filtered:
+                lines.append(f"- **{item.get('symbol', '?')}**: filtros: {text}")
             lines.append("")
 
     lines.append("**Segurança:** relatório somente leitura; nenhum comando de operação foi habilitado.")

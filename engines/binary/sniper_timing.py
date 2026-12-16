@@ -5,6 +5,34 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 BRT = ZoneInfo("America/Sao_Paulo")
 TIMEFRAME_SECONDS = {"M1": 60, "M3": 180}
+# Trap zones ported from the legacy sniper-v12 rules: entry seconds inside
+# the formation candle that historically attracted stop hunts / spread noise.
+# They only displace the calculated second within the already-allowed clamp;
+# they never block a signal by themselves.
+TRAP_ZONE_SECONDS = frozenset({2, 17, 32, 47})
+ENTRY_SECOND_MIN = 5
+ENTRY_SECOND_MAX = 50
+
+
+def avoid_trap_zone(second: int) -> tuple[int, bool]:
+    """Return (second, displaced) moving out of a trap zone if needed.
+
+    Prefers the next valid second; falls back to the previous valid second
+    only when no later second exists inside [ENTRY_SECOND_MIN,
+    ENTRY_SECOND_MAX]. If no displacement is possible the calculated second
+    is kept unchanged (displaced=False).
+    """
+    value = int(second)
+    if value not in TRAP_ZONE_SECONDS:
+        return value, False
+    for candidate in range(max(value + 1, ENTRY_SECOND_MIN),
+                           ENTRY_SECOND_MAX + 1):
+        if candidate not in TRAP_ZONE_SECONDS:
+            return candidate, True
+    for candidate in range(value - 1, ENTRY_SECOND_MIN - 1, -1):
+        if candidate not in TRAP_ZONE_SECONDS:
+            return candidate, True
+    return value, False
 
 def plan_sniper_window(epoch: float | None = None, timeframe: str = "M1", minimum_lead: int = 120,
                        expiration_timeframe: str | None = None) -> dict:
@@ -101,8 +129,15 @@ def plan_official_entry(epoch: float | None = None, direction: str | None = None
     basis["stream_age_seconds"] = stream_age
     basis["stream_adjustment_seconds"] = stream_adj
     second += stream_adj
-    exact_second = max(5, min(50, int(second)))
+    exact_second = max(ENTRY_SECOND_MIN, min(ENTRY_SECOND_MAX, int(second)))
     basis["clamped_second"] = exact_second
+    # Trap zones (:02/:17/:32/:47, legacy v12) only displace the second
+    # inside the clamp above; approval/actionability are untouched.
+    basis["trap_zone_seconds"] = sorted(TRAP_ZONE_SECONDS)
+    basis["original_second"] = exact_second
+    exact_second, displaced = avoid_trap_zone(exact_second)
+    basis["trap_zone_avoided"] = displaced
+    basis["final_second"] = exact_second
     formation = ((int(now + 5) + 59) // 60) * 60
     entry = formation + exact_second
     expiry = formation + 180
