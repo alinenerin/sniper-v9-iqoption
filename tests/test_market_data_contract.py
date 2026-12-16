@@ -72,7 +72,8 @@ class TestMarketDataContract(unittest.TestCase):
         self.assertEqual([row['timestamp'] for row in closed], [9300.0])
 
     def test_snapshot_requires_every_symbol_fresh_and_time_aligned(self):
-        now = 9750
+        # Latest M1 candles are closed bars; freshness counts from close.
+        now = 9810
         m5 = [candle(300 * i) for i in range(1, 32)]
         data = {
             'EURUSD': {'m1': [candle(9720)], 'm5': m5},
@@ -84,7 +85,7 @@ class TestMarketDataContract(unittest.TestCase):
         self.assertEqual(result['symbols']['EURUSD']['m5_closed_count'], 31)
 
     def test_snapshot_rejects_stale_symbol_even_if_others_are_fresh(self):
-        now = 9750
+        now = 9810
         m5 = [candle(300 * i) for i in range(1, 32)]
         data = {
             'EURUSD': {'m1': [candle(9720)], 'm5': m5},
@@ -93,6 +94,24 @@ class TestMarketDataContract(unittest.TestCase):
         result = validate_snapshot_freshness(data, now=now)
         self.assertFalse(result['ok'])
         self.assertTrue(any('GBPUSD:M1_STALE' in error for error in result['errors']))
+
+    def test_m1_freshness_measured_from_closed_candle_close(self):
+        # Regression (Actions run 49867923104): warm snapshot ready 10/10 but
+        # fetch blocked every pair with M1_STALE:104.3s. The latest closed
+        # M1 candle's OPEN is normally 60-120s old; freshness must be measured
+        # from its CLOSE against the 90s fast limit (104.3 - 60 = 44.3s).
+        m5 = [candle(300 * i) for i in range(1, 32)]
+        now = 9660 + 104.3
+        data = {'EURUSD': {'m1': [candle(9600), candle(9660)], 'm5': m5}}
+        result = validate_snapshot_freshness(data, now=now, max_m1_age_seconds=90)
+        self.assertTrue(result['ok'], result['errors'])
+        self.assertAlmostEqual(result['symbols']['EURUSD']['m1_age_seconds'], 44.3)
+        # Still fail-closed when the closed candle really is old: close age
+        # 150s > 90s limit must keep blocking.
+        stale = {'EURUSD': {'m1': [candle(9540)], 'm5': m5}}
+        result = validate_snapshot_freshness(stale, now=now, max_m1_age_seconds=90)
+        self.assertFalse(result['ok'])
+        self.assertTrue(any('EURUSD:M1_STALE:164.3s' in e for e in result['errors']))
 
     def test_snapshot_rejects_if_latest_m5_is_forming_and_only_29_closed(self):
         now = 9750

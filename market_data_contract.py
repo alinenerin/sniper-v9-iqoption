@@ -198,22 +198,32 @@ def validate_snapshot_freshness(symbols: Any, *, now: float | None = None,
         m1_times = [stamp for row in (m1_rows if isinstance(m1_rows, list) else [])
                     if (stamp := _timestamp_seconds(row)) is not None]
         m1_latest = max(m1_times) if m1_times else None
-        m1_age = max(0.0, observed - m1_latest) if m1_latest is not None else None
+        # Provider timestamps mark the candle start. Freshness is measured
+        # from the latest CLOSED M1 candle's close (same semantics as the
+        # warm-stream validator, fresh_enough and final timing): a closed
+        # candle's open is normally 60-120s old, so measuring from the open
+        # against a 90s limit rejected every scan starting after second 30
+        # of a minute even when the stream was fresh.
+        m1_closed = closed_candles(m1_rows, 60, now=observed)
+        m1_latest_closed = _timestamp_seconds(m1_closed[-1]) if m1_closed else None
+        m1_age = (max(0.0, observed - (m1_latest_closed + 60))
+                  if m1_latest_closed is not None else None)
         m5_closed = closed_candles(m5_rows, 300, now=observed)
         m5_latest = _timestamp_seconds(m5_closed[-1]) if m5_closed else None
         m5_close_timestamp = m5_latest + 300 if m5_latest is not None else None
         m5_close_age = max(0.0, observed - m5_close_timestamp) if m5_close_timestamp is not None else None
         details[symbol] = {
             "m1_latest_timestamp": m1_latest,
+            "m1_latest_closed_timestamp": m1_latest_closed,
             "m1_age_seconds": m1_age,
             "m5_closed_count": len(m5_closed),
             "m5_latest_closed_timestamp": m5_latest,
             "m5_close_age_seconds": m5_close_age,
         }
-        if m1_latest is None:
+        if m1_latest is None or m1_latest_closed is None:
             errors.append(f"{symbol}:M1_MISSING")
         else:
-            m1_stamps.append(m1_latest)
+            m1_stamps.append(m1_latest_closed)
             if m1_latest > observed + 2:
                 errors.append(f"{symbol}:M1_FUTURE")
             elif m1_age is not None and m1_age > float(max_m1_age_seconds):
