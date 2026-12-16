@@ -12,4 +12,4 @@ else
   echo "[start.sh] AVISO: SRC=$SRC | DEST=$DEST"
 fi
 
-exec python app.py
+exec python market_gateway.py

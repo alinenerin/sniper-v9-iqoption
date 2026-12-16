@@ -1,10 +1,10 @@
-import time, requests
+import os, time, requests
 from datetime import datetime, timedelta
 from pytz import timezone
 
 # ⚙️ CONFIGURAÇÕES
-EMAIL = "laiane.aline@gmail.com"
-SENHA = "alineegui95"
+EMAIL = os.getenv("IQ_USER", "")
+SENHA = os.getenv("IQ_PASS", "")
 BR    = timezone("America/Sao_Paulo")
 PARES = ["EURJPY-OTC","EURGBP-OTC","USDJPY","AUDUSD-OTC","EURUSD-OTC"]
 MIN_CONF = 75
@@ -56,7 +56,7 @@ def get_velas(par, n=55):
         ativo_td = ATIVOS_MAP.get(par.replace("-OTC","").replace("-op",""), "")
         if not ativo_td:
             return []
-        url = f"https://api.twelvedata.com/time_series?symbol={ativo_td}&interval=1min&outputsize={n}&apikey=1be0b948fb1c48bb997e350c542edafd"
+        url = f"https://api.twelvedata.com/time_series?symbol={ativo_td}&interval=1min&outputsize={n}&apikey={os.getenv("TWELVE_DATA_API_KEY", "")}"
         r = requests.get(url, timeout=8)
         vals = r.json().get("values", [])
         if not vals:
@@ -168,7 +168,10 @@ def roda():
             print(f"\n⚠️ Erro: {e}")
             time.sleep(5)
 
-try:
-    roda()
-except Exception as e:
-    print("\n❌ FIM:", e)
+if __name__ == "__main__":
+    if not EMAIL or not SENHA:
+        raise SystemExit("Defina IQ_USER e IQ_PASS no ambiente (nunca no código).")
+    try:
+        roda()
+    except Exception as e:
+        print("\n❌ FIM:", e)
