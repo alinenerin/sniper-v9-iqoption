@@ -15,17 +15,17 @@ class WorkflowRepairContractTests(unittest.TestCase):
         self.assertIn("MARKET_GATEWAY_URL: https://iqoption-readonly-gateway.onrender.com", workflow)
         self.assertNotIn("RAILWAY_GATEWAY_URL", workflow)
         self.assertIn("FAST_TRIAGE: ${{ github.event.inputs.fast_mode }}", workflow)
-        self.assertIn("REQUEST_M1_CANDLES: '1000'", workflow)
-        self.assertNotIn("github.event.inputs.fast_mode == 'true' && '120' || '1000'", workflow)
+        self.assertIn("github.event.inputs.fast_mode == 'true' && '120' || '1000'", workflow)
         self.assertIn("github.event.inputs.fast_mode == 'true' && '31' || '100'", workflow)
-        self.assertIn("github.event.inputs.fast_mode == 'true' && '8' || '25'", workflow)
-        self.assertIn("github.event.inputs.fast_mode == 'true' && '0' || '3'", workflow)
+        self.assertIn("github.event.inputs.fast_mode == 'true' && '12' || '25'", workflow)
+        self.assertIn("github.event.inputs.fast_mode == 'true' && '2' || '3'", workflow)
         self.assertNotIn("select_fast_candidates.py", workflow)
         self.assertNotIn("Fetch deep data for selected candidates", workflow)
         self.assertEqual(workflow.count("python scripts/fetch_market_gateway.py"), 1)
         timing_step = workflow.split("- name: Refresh final M1/M5 timing", 1)[1].split("- name:", 1)[0]
         self.assertIn("if: success()", timing_step)
-        self.assertNotIn("USE_WARM_STREAM:", timing_step)
+        self.assertIn("REQUEST_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '120' || '1000' }}", timing_step)
+        self.assertIn("MIN_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '100' || '1000' }}", timing_step)
         fast_input = workflow.split("      fast_mode:", 1)[1].split("      no_score_mode:", 1)[0]
         self.assertIn("default: false", fast_input)
         self.assertIn("-intelligence-v5", workflow)
@@ -246,8 +246,8 @@ class FastMarketLaneTests(unittest.TestCase):
             env.update({
                 "MARKET_GATEWAY_URL": "https://mock-gateway.invalid",
                 "SYMBOLS": " ".join(symbols), "FAST_TRIAGE": "true",
-                "REQUEST_M1_CANDLES": "1000", "REQUEST_M5_CANDLES": "31",
-                "MIN_M1_CANDLES": "1000", "MIN_M3_CANDLES": "30", "MIN_M5_CANDLES": "30",
+                "REQUEST_M1_CANDLES": "120", "REQUEST_M5_CANDLES": "31",
+                "MIN_M1_CANDLES": "100", "MIN_M3_CANDLES": "30", "MIN_M5_CANDLES": "25",
                 "MAX_CANDLE_AGE_SECONDS": "120", "FETCH_TIMEOUT_SECONDS": "3", "FETCH_RETRIES": "0",
                 "INCLUDE_OTC": "false", "OTC_ONLY": "false", "REQUIRE_PAYOUT": "false",
             })

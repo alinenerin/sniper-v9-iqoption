@@ -172,11 +172,13 @@ jobs:
           MARKET_GATEWAY_URL: https://iqoption-readonly-gateway.onrender.com
           FAST_TRIAGE: ${{ github.event.inputs.fast_mode }}
           USE_WARM_STREAM: ${{ github.event.inputs.otc_only != 'true' && github.event.inputs.include_otc != 'true' && !contains(github.event.inputs.symbols, '-OTC') && 'true' || 'false' }}
-          REQUEST_M1_CANDLES: '1000'
+          REQUEST_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '120' || '1000' }}
           REQUEST_M5_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '31' || '100' }}
+          MIN_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '100' || '1000' }}
+          MIN_M5_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '25' || '30' }}
           MAX_CANDLE_AGE_SECONDS: ${{ github.event.inputs.fast_mode == 'true' && '90' || '120' }}
-          FETCH_TIMEOUT_SECONDS: ${{ github.event.inputs.fast_mode == 'true' && '8' || '25' }}
-          FETCH_RETRIES: ${{ github.event.inputs.fast_mode == 'true' && '0' || '3' }}
+          FETCH_TIMEOUT_SECONDS: ${{ github.event.inputs.fast_mode == 'true' && '12' || '25' }}
+          FETCH_RETRIES: ${{ github.event.inputs.fast_mode == 'true' && '2' || '3' }}
         # The fetcher exits 0 with any valid pair; zero usable pairs remain fatal.
         run: |
           fetch_started=$(date +%s.%N)
@@ -292,7 +294,8 @@ jobs:
         env:
           MARKET_GATEWAY_URL: https://iqoption-readonly-gateway.onrender.com
           FAST_TRIAGE: 'true'
-          REQUEST_M1_CANDLES: '1000'
+          REQUEST_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '120' || '1000' }}
+          MIN_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '100' || '1000' }}
           MAX_CANDLE_AGE_SECONDS: '90'
         run: |
           timing_started=$(date +%s.%N)
