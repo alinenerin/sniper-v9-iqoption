@@ -8,7 +8,10 @@ blocked scan can be audited without opening the raw report artifact.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +26,16 @@ def _analyses(report: dict[str, Any], book_name: str) -> list[dict[str, Any]]:
     book = report.get(book_name) if isinstance(report, dict) else None
     rows = book.get("analyses") if isinstance(book, dict) else None
     return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def _is_otc_book(report: dict[str, Any], analyses: list[dict[str, Any]]) -> bool:
+    inputs = report.get("inputs") if isinstance(report.get("inputs"), dict) else {}
+    if inputs.get("otc_only") is True:
+        return True
+    return bool(analyses) and all(
+        str(item.get("market") or "").lower() == "otc"
+        or str(item.get("symbol") or "").upper().endswith("-OTC")
+        for item in analyses)
 
 
 def _score_text(value: Any) -> str:
@@ -173,10 +186,49 @@ def _forex_detail_lines(book: dict[str, Any],
     return lines
 
 
+def _epoch(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
+
+
 def build_issue_summary(report: dict[str, Any] | None,
-                        run_url: str | None = None) -> str:
-    """Return the markdown issue comment for a scan report (never raises)."""
-    report = report if isinstance(report, dict) else {}
+                        run_url: str | None = None,
+                        now_epoch: float | None = None) -> str:
+    """Return the markdown issue comment for a scan report (never raises).
+
+    Publication checkpoint: delivery validity is re-checked at render time
+    (the last step before the issue comment). Signals whose entry/setup
+    validity no longer has the publication margin are labelled expired and
+    never shown as official/actionable.
+    """
+    report = copy.deepcopy(report) if isinstance(report, dict) else {}
+    now = time.time() if now_epoch is None else float(now_epoch)
+    if report:
+        try:
+            from scripts.signal_reporting import enforce_delivery_validity
+            enforce_delivery_validity(
+                _analyses(report, "binary") + _analyses(report, "forex"),
+                now_epoch=now)
+            # Ranking must not keep an expired setup as best.
+            forex_book = report.get("forex") if isinstance(report.get("forex"), dict) else {}
+            ranking = forex_book.get("supreme_ranking") if isinstance(forex_book, dict) else None
+            if isinstance(ranking, dict):
+                approved = {str(a.get("symbol")) for a in _analyses(report, "forex")
+                            if (a.get("forex_supreme") or {}).get("approved") is True}
+                if ranking.get("best_setup") not in approved:
+                    ranking["best_setup"] = None
+                for row in ranking.get("ranking") or []:
+                    if isinstance(row, dict) and row.get("symbol") not in approved \
+                            and row.get("decision") == "SETUP_FORTE":
+                        row["decision"] = "AGUARDAR (expirado)"
+        except Exception:
+            pass  # presentation must never raise; report-side check already ran
     lines = ["## Resultado do Scan (somente leitura)", ""]
 
     if not report:
@@ -193,17 +245,47 @@ def build_issue_summary(report: dict[str, Any] | None,
             if item.get("signal_actionable") is True and "SINAL OFICIAL" in message:
                 lines += [message, ""]
 
+    binary_analyses = _analyses(report, "binary")
+    otc_book = _is_otc_book(report, binary_analyses)
     lines += [
+        f"**Mercado:** {'OTC' if otc_book else 'REAL (binárias + Forex)'}",
         f"**Modo:** {report.get('mode', 'desconhecido')}",
         f"**Execução de operações:** permitida = {report.get('execution_allowed', 'desconhecido')}",
         f"**Data UTC:** {report.get('timestamp_utc', 'não informada')}",
-        "",
     ]
+    reported_epoch = _epoch(report.get("timestamp_utc"))
+    if reported_epoch is not None:
+        lines.append(f"**Idade do relatório na publicação:** "
+                     f"{max(0.0, now - reported_epoch):.0f}s")
+    for book_name in ("binary", "forex"):
+        for item in _analyses(report, book_name):
+            entry = item.get("entry_timing") or {}
+            supreme = item.get("forex_supreme") or {}
+            deadline = None
+            if book_name == "forex" and supreme.get("approved") is True:
+                deadline = _epoch(supreme.get("valid_until_epoch")
+                                  or supreme.get("valid_until_utc"))
+            elif item.get("signal_actionable") is True:
+                deadline = _epoch(entry.get("entry_timestamp")
+                                  or entry.get("entry_at_utc"))
+            if deadline is not None:
+                lines.append(
+                    f"**Validade restante {item.get('symbol', '?')} "
+                    f"({book_name}):** {deadline - now:.0f}s até "
+                    f"{'fim da validade do setup' if book_name == 'forex' else 'a entrada'}")
+            if item.get("timing_status") == "EXPIRED" or supreme.get("expired") is True:
+                lines.append(
+                    f"**Sinal expirado {item.get('symbol', '?')} ({book_name}):** "
+                    "SIGNAL_EXPIRED_BEFORE_DELIVERY — não operar este sinal")
+    lines.append("")
 
     for book_name in ("binary", "forex"):
         book = report.get(book_name) if isinstance(report.get(book_name), dict) else {}
         analyses = _analyses(report, book_name)
-        lines += [f"### {book_name.upper()} — {book.get('status', 'sem status')}",
+        title = book_name.upper()
+        if book_name == "binary" and _is_otc_book(report, analyses):
+            title = "BINARY — OTC"
+        lines += [f"### {title} — {book.get('status', 'sem status')}",
                   f"Pares no relatório: {len(analyses)}", ""]
         if not analyses:
             continue

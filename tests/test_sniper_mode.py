@@ -80,8 +80,8 @@ class SniperEmissionTests(unittest.TestCase):
             "direction_vote_counts": {"CALL": 3, "PUT": 0},
             "direction_required_votes": 2, "direction_reason": "QUORUM_REACHED",
             "snapshot_id": "snapshot-abc",
-            "entry_timing": {"valid": True, "entry_timestamp": 1800000060.0,
-                              "expiry_timestamp": 1800000240.0, "exact_second": 0,
+            "entry_timing": {"valid": True, "entry_timestamp": 1800000180.0,
+                              "expiry_timestamp": 1800000360.0, "exact_second": 0,
                               "entry_at_utc": "2027-01-15T08:01:00+00:00"},
             "signal_actionable": True, "actionability_reasons": [],
         }
@@ -164,7 +164,7 @@ class SniperEmissionTests(unittest.TestCase):
         timing = plan_sniper_window(epoch=1800000023.4, timeframe="M1", minimum_lead=5,
                                     expiration_timeframe="M3")
         self.assertTrue(timing["valid"])
-        self.assertEqual(timing["minimum_lead_seconds"], 5)
+        self.assertGreaterEqual(timing["minimum_lead_seconds"], 120)  # delivery lead, never 5s
         self.assertEqual(timing["expiration_timeframe"], "M3")
         self.assertEqual(timing["expiry_timestamp"] - timing["entry_timestamp"], 180)
 
@@ -206,6 +206,7 @@ class ReportTimingIsolationTests(unittest.TestCase):
         reporting = types.ModuleType("scripts.signal_reporting")
         reporting.add_signal_fields = lambda *args, **kwargs: None
         reporting.build_signal_collections = lambda *args, **kwargs: {}
+        reporting.enforce_delivery_validity = lambda rows, **kwargs: list(rows)
         modules = {
             "config": config, "config.settings": settings,
             "runtime_agent_registry": registry, "market_data_contract": contract,
@@ -231,7 +232,7 @@ class ReportTimingIsolationTests(unittest.TestCase):
             analysis, datetime.fromtimestamp(1800000001.25, timezone.utc),
         )
         timing = analysis["entry_timing"]
-        self.assertEqual(timing["minimum_lead_seconds"], 5)
+        self.assertGreaterEqual(timing["minimum_lead_seconds"], 120)  # delivery lead, never 5s
         self.assertTrue(5 <= timing["exact_second"] <= 50)
         self.assertEqual(timing["entry_timestamp"],
                          timing["formation_timestamp"] + timing["exact_second"])
@@ -239,7 +240,7 @@ class ReportTimingIsolationTests(unittest.TestCase):
         self.assertEqual(timing["expiry_timestamp"], timing["formation_timestamp"] + 180)
         self.assertEqual(analysis["expiration"]["timeframe"], "M3")
 
-    def test_report_sniper_mode_alone_uses_five_second_m1_m3_timing(self):
+    def test_report_sniper_mode_uses_delivery_lead_m1_m3_timing(self):
         report = self.load_report_module()
         analysis = {
             "market": "binary", "symbol": "EURUSD", "approved": True,
@@ -248,7 +249,7 @@ class ReportTimingIsolationTests(unittest.TestCase):
         report._finalize_signal_actionability(
             analysis, datetime.fromtimestamp(1800000023.4, timezone.utc), sniper_mode=True,
         )
-        self.assertEqual(analysis["entry_timing"]["minimum_lead_seconds"], 5)
+        self.assertGreaterEqual(analysis["entry_timing"]["minimum_lead_seconds"], 120)
         self.assertEqual(analysis["entry_timing"]["timeframe"], "M1")
         self.assertEqual(analysis["entry_timing"]["expiration_timeframe"], "M3")
         self.assertTrue(5 <= analysis["entry_timing"]["exact_second"] <= 50)

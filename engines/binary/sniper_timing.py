@@ -41,9 +41,12 @@ def plan_sniper_window(epoch: float | None = None, timeframe: str = "M1", minimu
     tf = TIMEFRAME_SECONDS.get(entry_tf_name)
     expiry_tf_name = str(expiration_timeframe or entry_tf_name).upper()
     expiry_tf = TIMEFRAME_SECONDS.get(expiry_tf_name)
-    # The established standard plan remains a 120-second lead. The explicitly
-    # isolated sniper lane may request a 5-second lead for its next M1 boundary.
-    if tf is None or expiry_tf is None or minimum_lead < 5 or (minimum_lead < 120 and not (entry_tf_name == "M1" and expiry_tf_name == "M3")):
+    # Delivery lead floor: no lane may plan an entry closer than 120s,
+    # otherwise report->summary->issue->poll->chat delivery can arrive
+    # after the entry second (2026-12-16 incident). Requests below the
+    # floor are raised to it, never honored.
+    minimum_lead = max(120, int(minimum_lead))
+    if tf is None or expiry_tf is None:
         return {"valid": False, "reason": "UNSUPPORTED_TIMEFRAME_OR_LEAD", "execution_allowed": False}
     entry = ((int(now + minimum_lead) + tf - 1) // tf) * tf
     lead = entry - now
@@ -65,7 +68,8 @@ def next_candle_start(epoch: float | None = None, timeframe_seconds: int = 60) -
 
 def plan_official_entry(epoch: float | None = None, direction: str | None = None,
                         score: float | None = None, momentum_aligned: bool | None = None,
-                        stream_age_seconds: float | None = None) -> dict:
+                        stream_age_seconds: float | None = None,
+                        minimum_lead_seconds: float | None = None) -> dict:
     """Plan the official entry second inside the formation candle.
 
     The entry second is calculated deterministically from the evidence, never
@@ -80,8 +84,12 @@ def plan_official_entry(epoch: float | None = None, direction: str | None = None
     - Result clamped to [5, 50] so entry stays inside the formation candle
       with confirmation room and never at the noisy boundary second.
 
-    Formation candle is the next M1 boundary at least 5s ahead; expiry is the
-    M3 close, formation + 180s. Read-only: execution_allowed is always False.
+    Formation candle is the earliest M1 boundary whose entry second is at
+    least ``minimum_lead_seconds`` ahead (default from
+    core.signal_validity, 180s, never below 120s), so the signal can cover
+    report -> summary -> issue -> polling -> chat delivery latency and
+    never arrive expired. Expiry is the M3 close, formation + 180s.
+    Read-only: execution_allowed is always False.
     """
     now = time.time() if epoch is None else float(epoch)
     basis: dict = {"anchor_second": 42, "direction": str(direction or "").upper() or None}
@@ -138,11 +146,22 @@ def plan_official_entry(epoch: float | None = None, direction: str | None = None
     exact_second, displaced = avoid_trap_zone(exact_second)
     basis["trap_zone_avoided"] = displaced
     basis["final_second"] = exact_second
-    formation = ((int(now + 5) + 59) // 60) * 60
+    if minimum_lead_seconds is None:
+        try:
+            from core.signal_validity import min_lead_seconds
+            lead_floor = min_lead_seconds()
+        except Exception:
+            lead_floor = 180.0
+    else:
+        lead_floor = max(120.0, min(300.0, float(minimum_lead_seconds)))
+    basis["minimum_lead_seconds"] = lead_floor
+    # Earliest formation boundary with formation + exact_second >= now + lead.
+    import math
+    formation = int(math.ceil((now + lead_floor - exact_second) / 60.0)) * 60
     entry = formation + exact_second
     expiry = formation + 180
     return {
-        "valid": entry > now,
+        "valid": entry - now >= lead_floor,
         "timeframe": "M1", "timeframe_seconds": 60,
         "formation_timestamp": formation,
         "formation_at_brt": datetime.fromtimestamp(formation, BRT).strftime("%H:%M"),
@@ -155,6 +174,6 @@ def plan_official_entry(epoch: float | None = None, direction: str | None = None
         "expiry_timestamp": expiry,
         "expiry_at_brt": datetime.fromtimestamp(expiry, BRT).strftime("%H:%M:%S"),
         "lead_time_seconds": round(entry - now, 3),
-        "minimum_lead_seconds": 5,
+        "minimum_lead_seconds": lead_floor,
         "execution_allowed": False,
     }

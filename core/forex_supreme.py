@@ -249,7 +249,23 @@ def evaluate_forex_supreme(analysis: Mapping[str, Any], m1_candles, m5_candles,
     gate("score", score >= minimum, f"FOREX_SCORE_BELOW_{minimum:g}", {"score": score})
 
     approved = all(g["passed"] for g in gates.values()) and direction is not None
+    # Setup validity: one M15 execution candle from evaluation (see
+    # core.signal_validity). Publication re-checks this deadline; an
+    # expired setup becomes AGUARDAR, never a stale delivered signal.
+    try:
+        from core.signal_validity import forex_validity_seconds
+        validity = forex_validity_seconds()
+    except Exception:
+        validity = 900.0
+    evaluated = at or datetime.now(timezone.utc)
+    if evaluated.tzinfo is None:
+        evaluated = evaluated.replace(tzinfo=timezone.utc)
+    valid_until = evaluated + timedelta(seconds=validity)
     result = {
+        "evaluated_at_utc": evaluated.astimezone(timezone.utc).isoformat(),
+        "valid_until_utc": valid_until.astimezone(timezone.utc).isoformat(),
+        "valid_until_epoch": valid_until.timestamp(),
+        "validity_seconds": validity,
         "approved": approved, "decision": "SETUP_FORTE" if approved else "AGUARDAR",
         "symbol": symbol, "direction": direction, "score": score,
         "score_minimum": minimum, "gates": gates, "reasons": reasons,

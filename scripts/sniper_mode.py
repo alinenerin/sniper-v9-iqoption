@@ -129,7 +129,14 @@ def classify_early_timing(analysis: dict[str, Any], emitted_epoch: float) -> tup
     expired = any(marker in reason_text for marker in (
         "EXPIRED", "EXPIRES", "WINDOW_PASSED", "ENTRY_TIME_IN_PAST",
     ))
-    if expired or (entry_epoch is not None and entry_epoch <= emitted_epoch):
+    # Delivery margin: entry must still be far enough ahead to survive
+    # publication -> polling -> chat delivery (core.signal_validity).
+    try:
+        from core.signal_validity import publication_margin_seconds
+        margin = publication_margin_seconds()
+    except Exception:
+        margin = 120.0
+    if expired or entry_epoch is None or entry_epoch - emitted_epoch < margin:
         return "TOO_LATE", False
     exact_second = entry.get("exact_second")
     if (analysis.get("signal_actionable") is True and entry.get("valid") is True
