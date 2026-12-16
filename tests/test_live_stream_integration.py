@@ -2,7 +2,6 @@ import json
 import os
 import runpy
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -13,7 +12,13 @@ from scripts.fast_market_lane import build_fast_timing
 from scripts.warm_readonly_gateway import SYMBOLS, validate_ready
 
 
-NOW = time.time()
+# Frozen fixture clock, aligned 30s into an M5 bucket. The snapshot must
+# never be built from the real clock: capturing time.time() at import made
+# the last closed M1 candle 60-120s old before the test even ran, so any
+# delay between import and validation crossed the 120s freshness limit
+# (M1_STALE) and flaked the scan. Production freshness checks stay as-is;
+# the test freezes time instead.
+FIXED_NOW = float(int(1_700_000_000 // 300) * 300 + 30)
 
 
 def candle_rows(interval, count, last_open):
@@ -25,17 +30,17 @@ def candle_rows(interval, count, last_open):
     ]
 
 
-def ready_snapshot():
-    m1_last = int(NOW // 60) * 60 - 60
-    m5_last = int(NOW // 300) * 300 - 300
+def ready_snapshot(now=FIXED_NOW):
+    m1_last = int(now // 60) * 60 - 60
+    m5_last = int(now // 300) * 300 - 300
     symbols = {}
     for symbol in SYMBOLS:
         assessment = assess_pair(candle_rows(60, 1000, m1_last),
                                  candle_rows(300, 31, m5_last),
-                                 NOW - 2, NOW - 3, now=NOW)
+                                 now - 2, now - 3, now=now)
         symbols[symbol] = pair_payload(symbol, assessment)
     return {"ok": True, "ready": True, "status": "ready",
-            "symbols": symbols, "observed_timestamp": NOW,
+            "symbols": symbols, "observed_timestamp": now,
             "read_only": True, "execution_allowed": False,
             "executor_enabled": False}
 
@@ -61,6 +66,20 @@ class LiveStreamIntegrationTests(unittest.TestCase):
         enabled = json.loads(json.dumps(snapshot))
         enabled["executor_enabled"] = True
         self.assertIn("EXECUTOR_GUARD_MISSING", validate_ready(enabled)[1])
+
+    def test_ready_snapshot_is_frozen_not_built_from_real_clock(self):
+        # Regression: building the fixture from time.time() at import made
+        # the last closed M1 candle cross the 120s freshness limit whenever
+        # validation ran a little later (M1_STALE flake). The fixture clock
+        # is frozen, so the snapshot is identical no matter when it is built.
+        with patch("time.time", return_value=FIXED_NOW + 100_000):
+            snapshot = ready_snapshot()
+        self.assertEqual(snapshot["observed_timestamp"], FIXED_NOW)
+        ready, errors = validate_ready(snapshot)
+        self.assertTrue(ready, errors)
+        pair = snapshot["symbols"][SYMBOLS[0]]
+        self.assertEqual(pair["m1"]["closed_candle_age_seconds"], 30.0)
+        self.assertEqual(pair["m5"]["closed_candle_age_seconds"], 30.0)
 
     def test_subset_scan_starts_and_checks_full_real_fx_warm_universe(self):
         from unittest.mock import patch
@@ -106,7 +125,10 @@ class LiveStreamIntegrationTests(unittest.TestCase):
                         "REQUIRE_PAYOUT": "false"})
             try:
                 os.chdir(cwd)
-                with patch.dict(os.environ, env), patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                # Freeze the wall clock at the fixture instant so freshness
+                # validation inside the fetch script is deterministic and
+                # independent of when the suite actually runs.
+                with patch.dict(os.environ, env), patch("urllib.request.urlopen", side_effect=fake_urlopen), patch("time.time", return_value=FIXED_NOW):
                     with self.assertRaises(SystemExit) as exit_result:
                         runpy.run_path(str(root / "scripts/fetch_market_gateway.py"), run_name="__main__")
                 self.assertEqual(exit_result.exception.code, 0)
