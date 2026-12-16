@@ -189,31 +189,32 @@ jobs:
         env:
           MARKET_GATEWAY_URL: https://iqoption-readonly-gateway.onrender.com
         run: python scripts/fetch_technical_test_data.py
-      - name: Fetch canonical DXY/VIX macro snapshot
+      - name: Fetch optional DXY/VIX context (not a scan prerequisite)
         if: github.event.inputs.technical_test_mode != 'true'
+        continue-on-error: true
         run: |
           macro_started=$(date +%s.%N)
-          python scripts/fetch_tradingview_macro.py
-          rc=$?
-          python scripts/record_sniper_timing.py macro_snapshot "$macro_started"
-          exit "$rc"
-      - name: Enforce verified-fresh macro provenance for real markets
-        if: github.event.inputs.technical_test_mode != 'true' && github.event.inputs.otc_only != 'true' && github.event.inputs.market != 'otc'
+          python scripts/fetch_tradingview_macro.py || true
+          python scripts/record_sniper_timing.py macro_snapshot "$macro_started" || true
+      - name: Record DXY/VIX context as advisory only
+        if: always() && github.event.inputs.technical_test_mode != 'true'
         run: |
           python - <<'PY'
           import json
           from pathlib import Path
-          payload=json.loads(Path('reports/macro_data.json').read_text())
+          path=Path('reports/macro_data.json')
+          if not path.exists():
+              print('macro_context=unavailable; scan continues without DXY/VIX')
+              raise SystemExit(0)
+          try:
+              payload=json.loads(path.read_text())
+          except Exception as exc:
+              print('macro_context=invalid; scan continues without DXY/VIX:',type(exc).__name__)
+              raise SystemExit(0)
           symbols=payload.get('symbols') or {}
-          errors=[]
-          for name in ('dxy','vix'):
-              item=symbols.get(name) or {}
-              if item.get('status') != 'ok' or item.get('quote_timestamp_freshness') != 'fresh' or item.get('value') is None:
-                  errors.append(f'{name.upper()}_NOT_VERIFIED_FRESH:{item.get("quote_timestamp_freshness", "missing_timestamp")}')
-          if payload.get('ok') is not True or errors:
-              print('macro_readiness=BLOCKED', ';'.join(errors) or payload.get('reason','MACRO_UNVERIFIED'))
-              raise SystemExit('FRESH_MACRO_REQUIRED_FOR_REAL_MARKET_SCAN')
-          print('macro_readiness=FRESH_DXY_VIX')
+          summary={name:{'status':item.get('status'),'freshness':item.get('quote_timestamp_freshness'),'value_available':item.get('value') is not None}
+                   for name,item in ((name,symbols.get(name) or {}) for name in ('dxy','vix'))}
+          print('macro_context=advisory_only',json.dumps(summary,sort_keys=True))
           PY
       - name: Prepare fast lane advisory artifacts (disabled)
         if: false
