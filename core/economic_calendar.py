@@ -5,7 +5,9 @@ HIGH-impact economic event. Here that is a pure, consultive evaluation:
 it reports whether a symbol sits in a risk window but never blocks a
 signal. It can be promoted to a gate later, after its effect is measured.
 
-Data source: none is wired yet, by design. The repository has news/macro
+Data source: core.calendar_feed (ForexFactory/FairEconomy JSON, 1h
+cache) feeds the Forex Supreme gate via the scan report; see that module.
+The repository also has news/macro
 context (FinBERT via ``scripts/run_finbert_inference.py``, macro snapshot
 via ``scripts/fetch_tradingview_macro.py`` / ``reports/macro_data.json``,
 news shield in ``core/integrations/``), but none of them exposes scheduled
@@ -60,7 +62,9 @@ def _currencies(symbol: str) -> list[str]:
 
 def evaluate_calendar_risk(events: Iterable[Mapping[str, Any]] | None,
                            symbol: str,
-                           at: Any = None) -> dict[str, Any]:
+                           at: Any = None,
+                           before_minutes: float = BEFORE_EVENT_MINUTES,
+                           after_minutes: float = AFTER_EVENT_MINUTES) -> dict[str, Any]:
     """Return advisory calendar risk for ``symbol`` at instant ``at``.
 
     ``at`` accepts epoch seconds, a datetime, or an ISO-8601 string; when
@@ -74,8 +78,8 @@ def evaluate_calendar_risk(events: Iterable[Mapping[str, Any]] | None,
     base: dict[str, Any] = {
         "symbol": str(symbol or "").upper(),
         "currencies": _currencies(symbol),
-        "window_before_minutes": BEFORE_EVENT_MINUTES,
-        "window_after_minutes": AFTER_EVENT_MINUTES,
+        "window_before_minutes": before_minutes,
+        "window_after_minutes": after_minutes,
         "advisory": True,
         "affects_approval": False,
         "read_only": True,
@@ -101,7 +105,7 @@ def evaluate_calendar_risk(events: Iterable[Mapping[str, Any]] | None,
         considered += 1
         delta_minutes = (event_epoch - moment) / 60.0
         # Risk window: [event-30min, event+10min] inclusive.
-        if -AFTER_EVENT_MINUTES <= delta_minutes <= BEFORE_EVENT_MINUTES:
+        if -after_minutes <= delta_minutes <= before_minutes:
             in_window = True
         candidate = {
             "currency": currency or None,
@@ -110,6 +114,8 @@ def evaluate_calendar_risk(events: Iterable[Mapping[str, Any]] | None,
                 event_epoch, timezone.utc).isoformat(),
             "minutes_until_event": round(delta_minutes, 2),
             "title": event.get("title") or event.get("event"),
+            "forecast": event.get("forecast"),
+            "previous": event.get("previous"),
         }
         if nearest is None or abs(delta_minutes) < abs(
                 nearest["minutes_until_event"]):
