@@ -125,14 +125,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .venv
-          key: v16-python311-${{ runner.os }}-${{ hashFiles('requirements.txt') }}-intelligence-v5
+          key: v16-python311-${{ runner.os }}-${{ hashFiles('requirements.txt', 'requirements-heavy.txt') }}-intelligence-v5
       - name: Prepare Python intelligence environment
         if: steps.python-env-cache.outputs.cache-hit != 'true' && github.event.inputs.technical_test_mode != 'true'
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/pip install -r requirements.txt
-          .venv/bin/pip install 'Darts>=0.30,<1.0' 'timesfm[torch]>=2.0,<3.0' 'torch>=2.2' 'transformers>=4.40' sentencepiece requests 'xgboost>=2.0' scikit-learn
+          .venv/bin/pip install -r requirements-heavy.txt
       - name: Activate cached Python environment
         if: github.event.inputs.technical_test_mode != 'true'
         run: echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
@@ -146,24 +145,26 @@ jobs:
             echo 'python_env_cache=hit; skipping reinstall, verifying imports only'
           else
             echo 'python_env_cache=miss; installing dependencies'
-            python -m pip install --disable-pip-version-check -r requirements.txt
-            python -m pip install --disable-pip-version-check 'Darts>=0.30,<1.0' 'timesfm[torch]>=2.0,<3.0' 'torch>=2.2' 'transformers>=4.40' sentencepiece requests 'xgboost>=2.0' scikit-learn
+            python -m pip install --disable-pip-version-check -r requirements-heavy.txt
           fi
           if ! python - <<'PYDEPS'
           import importlib.metadata as metadata
           import numpy, pytz, pandas, requests, darts, timesfm, torch
-          for module, package in ((darts, 'darts'), (timesfm, 'timesfm'), (torch, 'torch')):
+          import chronos, xgboost
+          for module, package in ((darts, 'darts'), (timesfm, 'timesfm'), (torch, 'torch'),
+                                  (chronos, 'chronos-forecasting'), (xgboost, 'xgboost')):
               print(f'{package}_import=OK version={metadata.version(package)}')
           print('core_dependencies=OK', numpy.__version__, pytz.__version__)
           PYDEPS
           then
             echo 'cached_dependencies_broken=repairing_with_reinstall'
-            python -m pip install --disable-pip-version-check -r requirements.txt
-            python -m pip install --disable-pip-version-check 'Darts>=0.30,<1.0' 'timesfm[torch]>=2.0,<3.0' 'torch>=2.2' 'transformers>=4.40' sentencepiece requests 'xgboost>=2.0' scikit-learn
+            python -m pip install --disable-pip-version-check -r requirements-heavy.txt
             python - <<'PYDEPS'
           import importlib.metadata as metadata
           import numpy, pytz, pandas, requests, darts, timesfm, torch
-          for module, package in ((darts, 'darts'), (timesfm, 'timesfm'), (torch, 'torch')):
+          import chronos, xgboost
+          for module, package in ((darts, 'darts'), (timesfm, 'timesfm'), (torch, 'torch'),
+                                  (chronos, 'chronos-forecasting'), (xgboost, 'xgboost')):
               print(f'{package}_import=OK version={metadata.version(package)}')
           print('core_dependencies=OK', numpy.__version__, pytz.__version__)
           PYDEPS
@@ -257,7 +258,7 @@ jobs:
           python - <<'PY'
           import json
           base={'status':'blocked','read_only':True,'execution_allowed':False,'components':{}}
-          for name in ('darts_inference','timesfm_inference','xgboost_inference'):
+          for name in ('darts_inference','timesfm_inference','chronos_inference','xgboost_inference'):
               json.dump(base,open('reports/'+name+'.json','w'))
           finbert=dict(base, provider='Finnhub', fetch_diagnostics={'valid_json':True})
           json.dump(finbert,open('reports/finbert_inference.json','w'))
@@ -268,7 +269,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/huggingface
-          key: finbert-timesfm-google-timesfm-2.5-200m-${{ runner.os }}-v3
+          key: finbert-timesfm-chronos2-${{ runner.os }}-v4
       - name: Run intelligence modules in parallel (read-only)
         if: github.event.inputs.technical_test_mode != 'true'
         continue-on-error: true
@@ -284,22 +285,25 @@ jobs:
           set +e
           mkdir -p reports/module-logs
           python scripts/run_timesfm_inference.py > reports/module-logs/timesfm.log 2>&1; r2=$?
+          python scripts/run_chronos_inference.py > reports/module-logs/chronos.log 2>&1; r6=$?
           python scripts/run_darts_inference.py > reports/module-logs/darts.log 2>&1 & p1=$!
           python scripts/run_finbert_inference.py > reports/module-logs/finbert.log 2>&1 & p3=$!
           python scripts/train_xgboost_inference.py > reports/module-logs/xgboost.log 2>&1 & p4=$!
           python scripts/run_m5_inference.py > reports/module-logs/m5_shadow.log 2>&1 & p5=$!
           wait $p1; r1=$?; wait $p3; r3=$?; wait $p4; r4=$?; wait $p5; r5=$?
           python scripts/record_sniper_timing.py mandatory_and_advisory_modules "$modules_started"
-          echo "module_exit_codes darts=$r1 timesfm=$r2 finbert=$r3 xgboost=$r4 m5_shadow=$r5"
-          export DARTS_RC="$r1" TIMESFM_RC="$r2" FINBERT_RC="$r3" XGBOOST_RC="$r4" M5_SHADOW_RC="$r5"
+          echo "module_exit_codes darts=$r1 timesfm=$r2 finbert=$r3 xgboost=$r4 m5_shadow=$r5 chronos=$r6"
+          export DARTS_RC="$r1" TIMESFM_RC="$r2" FINBERT_RC="$r3" XGBOOST_RC="$r4" M5_SHADOW_RC="$r5" CHRONOS_RC="$r6"
           python - <<'PYMODULES'
           import json, os
           from pathlib import Path
-          codes = {name: int(os.environ[f"{name}_RC"]) for name in ("DARTS", "TIMESFM", "FINBERT", "XGBOOST", "M5_SHADOW")}
+          codes = {name: int(os.environ[f"{name}_RC"]) for name in ("DARTS", "TIMESFM", "FINBERT", "XGBOOST", "M5_SHADOW", "CHRONOS")}
           status = {"read_only": True, "execution_allowed": False,
-                    "modules": {name.lower(): {"status": "completed" if rc == 0 else "error", "exit_code": rc}
+                    "modules": {name.lower(): {"status": "completed" if rc == 0 else "error", "exit_code": rc,
+                                                "role": "advisory" if name == "CHRONOS" else "standard"}
                                 for name, rc in codes.items()},
-                    "failed_modules": [name.lower() for name, rc in codes.items() if rc != 0]}
+                    "failed_modules": [name.lower() for name, rc in codes.items() if rc != 0 and name != "CHRONOS"],
+                    "advisory_failures": [name.lower() for name, rc in codes.items() if rc != 0 and name == "CHRONOS"]}
           Path("reports/module-logs/module_status.json").write_text(json.dumps(status, indent=2) + "\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               summary.write("### Read-only intelligence module status\n\n")
@@ -310,6 +314,7 @@ jobs:
           PYMODULES
           echo "--- xgboost.log ---"; cat reports/module-logs/xgboost.log || true
           echo "--- timesfm.log ---"; tail -80 reports/module-logs/timesfm.log || true
+          echo "--- chronos.log ---"; tail -80 reports/module-logs/chronos.log || true
           echo "--- m5_shadow.log ---"; cat reports/module-logs/m5_shadow.log || true
           if [ "$r1" -ne 0 ] || [ "$r2" -ne 0 ] || [ "$r3" -ne 0 ] || [ "$r4" -ne 0 ] || [ "$r5" -ne 0 ]; then
             if [ "${{ github.event.inputs.fast_mode }}" = "true" ]; then
