@@ -32,11 +32,18 @@ class WorkflowRepairContractTests(unittest.TestCase):
         self.assertIn("default: false", fast_input)
         self.assertIn("-intelligence-v5", workflow)
         repair = workflow.split("- name: Verify and repair cached dependencies", 1)[1].split("- name:", 1)[0]
-        for dep in ("Darts>=0.30,<1.0", "timesfm>=1.3.0", "torch>=2.2", "transformers>=4.40", "sentencepiece", "requests", "xgboost>=2.0", "scikit-learn"):
-            self.assertIn(dep, repair)
-        for mod in ("darts", "timesfm", "torch"):
-            self.assertIn(f"import numpy, pytz, pandas, requests, darts, timesfm, torch", repair)
-            self.assertIn("{package}_import=OK", repair)
+        # Heavy deps are pinned in requirements-heavy.txt (Python 3.11 ranges);
+        # the workflow must install from that file, never loose ranges.
+        self.assertIn("pip install --disable-pip-version-check -r requirements-heavy.txt", repair)
+        for loose in ("Darts>=0.30", "timesfm>=1.3.0", "xgboost>=2.0"):
+            self.assertNotIn(loose, workflow)
+        heavy = (ROOT / "requirements-heavy.txt").read_text()
+        for dep in ("Darts>=0.41,<0.49", "timesfm[torch]>=2.0,<3.0",
+                    "chronos-forecasting>=2.0,<3.0", "xgboost>=3.0,<3.3"):
+            self.assertIn(dep, heavy)
+        self.assertIn("import numpy, pytz, pandas, requests, darts, timesfm, torch", repair)
+        self.assertIn("import chronos, xgboost", repair)
+        self.assertIn("{package}_import=OK", repair)
         self.assertIn("unittest discover -s tests -t . -v", workflow)
         compile_step = workflow.split("- name: Compile read-only analysis modules", 1)[1].split("- name:", 1)[0]
         self.assertIn("scripts/warm_final_timing.py", compile_step)
