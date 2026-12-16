@@ -62,10 +62,11 @@ class ScanIssueSummaryTest(unittest.TestCase):
                 "vetoes": [],
                 "actionability_reasons": [],
                 "components": {},
+                "entry_timing": {"entry_timestamp": 1800000180.0},
                 "user_message": official,
             }]},
         }
-        summary = build_issue_summary(report)
+        summary = build_issue_summary(report, now_epoch=1800000000.0)
         self.assertLess(summary.index("SINAL OFICIAL"), summary.index("**Modo:**"))
         self.assertIn("| AUDJPY | 88.0 | PUT | PUT/PUT/PUT | sim | sim |", summary)
         self.assertNotIn("Motivos por par", summary)
@@ -102,6 +103,7 @@ class ScanIssueSummaryTest(unittest.TestCase):
                                "gates": {"session": {"passed": True, "reason": None},
                                          "score": {"passed": True, "reason": None}},
                                "plan": plan, "weekly": weekly,
+                               "valid_until_epoch": 1800000900.0,
                                "user_message": "🏛️ FOREX SUPREME · SINAL (análise, sem execução)"}},
                           {"symbol": "GBPUSD", "score": 71.0, "approved": False,
                            "signal_actionable": False,
@@ -114,7 +116,7 @@ class ScanIssueSummaryTest(unittest.TestCase):
                                                    "reason": "FOREX_SCORE_BELOW_90"}},
                                "plan": None, "weekly": weekly}}]},
         }
-        summary = build_issue_summary(report)
+        summary = build_issue_summary(report, now_epoch=1800000000.0)
         self.assertIn("**Ranking Forex Supreme (4 pares principais):**", summary)
         self.assertIn("| EURUSD | 92.0 | BUY | SETUP_FORTE |", summary)
         self.assertIn("| GBPUSD | 71.0 | SELL | AGUARDAR |", summary)

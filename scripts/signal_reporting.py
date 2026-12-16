@@ -177,3 +177,83 @@ def format_signal_summary(analyses: Iterable[dict[str, Any]]) -> list[str]:
             lines.append(f"{symbol} {direction} score={score_text} approved=NO reason={reason}")
     lines.append("=== FIM SINAIS ===")
     return lines
+
+
+def enforce_delivery_validity(analyses: Iterable[dict[str, Any]],
+                              now_epoch: float | None = None,
+                              margin_seconds: float | None = None) -> list[dict[str, Any]]:
+    """Last checkpoint before publication: never publish an expired signal.
+
+    Binary/OTC: actionable only if entry is >= margin in the future.
+    Forex: Supreme-approved only if valid_until is >= margin in the future.
+    Expired signals stay recorded with SIGNAL_EXPIRED_BEFORE_DELIVERY and
+    an explicit expired message; they are never actionable/official.
+    Fail-closed on missing timestamps. Mutates and returns the analyses.
+    """
+    import time as _time
+    try:
+        from core.signal_validity import EXPIRED_REASON, delivery_check
+    except Exception:  # pragma: no cover - validity module is in-repo
+        EXPIRED_REASON = "SIGNAL_EXPIRED_BEFORE_DELIVERY"
+
+        def delivery_check(deadline, now, margin=None):  # type: ignore
+            m = 120.0 if margin is None else float(margin)
+            try:
+                remaining = float(deadline) - float(now)
+            except (TypeError, ValueError):
+                return {"valid": False, "remaining_seconds": None,
+                        "margin_seconds": m, "reason": EXPIRED_REASON}
+            return {"valid": remaining >= m, "remaining_seconds": round(remaining, 3),
+                    "margin_seconds": m,
+                    "reason": None if remaining >= m else EXPIRED_REASON}
+
+    now = _time.time() if now_epoch is None else float(now_epoch)
+    rows = list(analyses)
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        market = str(item.get("market") or "").lower()
+        supreme = item.get("forex_supreme") if isinstance(item.get("forex_supreme"), dict) else None
+        is_forex_setup = supreme is not None and supreme.get("approved") is True
+        is_actionable = item.get("signal_actionable") is True
+        if not is_actionable and not is_forex_setup:
+            continue
+        if is_forex_setup:
+            deadline = _as_epoch(supreme.get("valid_until_epoch")
+                                 or supreme.get("valid_until_utc"))
+        else:
+            entry = item.get("entry_timing") or {}
+            deadline = _as_epoch(entry.get("entry_timestamp") or entry.get("entry_at_utc"))
+        check = delivery_check(deadline, now, margin_seconds)
+        item["delivery_validity"] = {**check, "checked_at_epoch": now}
+        if check["valid"]:
+            continue
+        reasons = list(item.get("actionability_reasons") or [])
+        if EXPIRED_REASON not in reasons:
+            reasons.append(EXPIRED_REASON)
+        item["actionability_reasons"] = reasons
+        item["signal_actionable"] = False
+        item["timing_status"] = "EXPIRED"
+        symbol = item.get("symbol") or "?"
+        direction = str(item.get("direction_confirmed") or "").upper()
+        score = item.get("score")
+        score_text = f"{float(score):.1f}" if isinstance(score, (int, float)) else "N/D"
+        item["user_message"] = (
+            f"SINAL EXPIRADO {direction} {symbol} | score {score_text} | "
+            "janela de entrada expirada antes da entrega "
+            f"({EXPIRED_REASON}); não operar este sinal")
+        if isinstance(item.get("signal"), dict):
+            item["signal"]["expired"] = True
+            item["signal"]["expired_reason"] = EXPIRED_REASON
+        if supreme is not None and supreme.get("approved") is True:
+            supreme["approved"] = False
+            supreme["decision"] = "AGUARDAR"
+            supreme["expired"] = True
+            supreme_reasons = list(supreme.get("reasons") or [])
+            if EXPIRED_REASON not in supreme_reasons:
+                supreme_reasons.append(EXPIRED_REASON)
+            supreme["reasons"] = supreme_reasons
+            supreme["plan"] = None
+            supreme["user_message"] = item["user_message"]
+            item["approved"] = False
+    return rows

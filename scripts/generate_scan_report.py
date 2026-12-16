@@ -41,7 +41,8 @@ except (ImportError, ModuleNotFoundError):
 
 from runtime_agent_registry import evidence_manifest
 from market_data_contract import snapshot_id as make_snapshot_id
-from scripts.signal_reporting import add_signal_fields, build_signal_collections
+from scripts.signal_reporting import (add_signal_fields, build_signal_collections,
+                                      enforce_delivery_validity)
 
 M5_INTERVAL_SECONDS = 300
 M5_MIN_COMPLETED_CANDLES = 25
@@ -580,9 +581,10 @@ def _finalize_signal_actionability(analysis: dict[str, Any], checked_at: datetim
                     stream_age_seconds=candle_timing_evidence.get("stream_update_age_seconds"),
                 )
             else:
+                from core.signal_validity import min_lead_seconds as _min_lead
                 timing = plan_sniper_window(
                     epoch=checked_at.timestamp(), timeframe="M1",
-                    minimum_lead=5 if sniper_mode else 120,
+                    minimum_lead=int(_min_lead()),
                     expiration_timeframe="M3" if sniper_mode else None,
                 )
         except (ImportError, ModuleNotFoundError):
@@ -1122,6 +1124,11 @@ def main() -> int:
         _finalize_signal_actionability(analysis, actionability_checked_at, sniper_mode=sniper_mode)
     for analysis in binary:
         add_signal_fields(analysis, actionability_checked_at.isoformat())
+    # Fast publication path: delivery validity is decided NOW, before the
+    # advisory manifests/dashboard below. A signal whose entry (binary/OTC)
+    # or setup validity (Forex) no longer has the publication margin is
+    # recorded expired and can never be published as actionable.
+    enforce_delivery_validity(all_analyses, now_epoch=time.time())
     signal_collections = build_signal_collections(binary)
 
     # Build every agent view from the actual component records on each analysis.
@@ -1157,12 +1164,22 @@ def main() -> int:
     best_actionable_candidate = actionable_ranked[0] if actionable_ranked else None
     result = {
         "schema_version": "2.3", "timestamp_utc": actionability_checked_at.isoformat(),
+        "pipeline_latency": {
+            "observed_at_utc": observed_at.isoformat(),
+            "actionability_checked_at_utc": actionability_checked_at.isoformat(),
+            "analysis_seconds": round(
+                actionability_checked_at.timestamp() - observed_at.timestamp(), 3),
+            "note": "fetch/analysis precede observed_at; entry lead and "
+                    "publication margin cover report->summary->issue->poll->chat",
+        },
         "commit": os.getenv("GITHUB_SHA"), "workflow_run_id": os.getenv("GITHUB_RUN_ID"),
         "mode": "read_only", "read_only": True,
         "execution_allowed": False, "executor_enabled": False,
         "forex": {"status": "completed" if run_forex else "not_requested", "analyses": forex,
                   "supreme_ranking": __import__("core.forex_supreme", fromlist=["rank_forex"]).rank_forex(forex) if run_forex else None},
-        "binary": {"status": "completed" if run_binary else "not_requested", "analyses": binary},
+        "binary": {"status": "completed" if run_binary else "not_requested",
+                   "market_label": "OTC" if (run_otc and not run_real_binary) else "REAL",
+                   "analyses": binary},
         "market_data": market_data,
         "macro_data": macro_data,
         "agent_dashboard": agent_dashboard,
