@@ -286,9 +286,10 @@ class SniperWorkflowContractTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/unified_readonly_scan.yml").read_text()
         fetcher = (ROOT / "scripts/fetch_market_gateway.py").read_text()
         committee = (ROOT / "core/trading_crew.py").read_text()
-        self.assertIn("REQUEST_M1_CANDLES: '1000'", workflow)
-        self.assertIn("max(1000, int(os.getenv('MIN_M1_CANDLES', '1000'))) if fast_triage", fetcher)
-        self.assertIn("max(1000, int(os.getenv('REQUEST_M1_CANDLES', '1000'))) if fast_triage", fetcher)
+        self.assertIn("github.event.inputs.fast_mode == 'true' && '120' || '1000'", workflow)
+        self.assertIn("if fast_triage:", fetcher)
+        self.assertIn("REQUEST_M1_CANDLES', '120'", fetcher)
+        self.assertIn("REQUEST_M1_CANDLES', '1000'", fetcher)
         for specialist in ("darts", "smc", "vsa", "timesfm", "xgboost", "m5"):
             self.assertIn(specialist, committee)
         self.assertIn("prepare_inputs_from_env", (ROOT / "scripts/sniper_mode.py").read_text())

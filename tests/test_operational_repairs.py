@@ -15,11 +15,10 @@ class WorkflowRepairContractTests(unittest.TestCase):
         self.assertIn("MARKET_GATEWAY_URL: https://iqoption-readonly-gateway.onrender.com", workflow)
         self.assertNotIn("RAILWAY_GATEWAY_URL", workflow)
         self.assertIn("FAST_TRIAGE: ${{ github.event.inputs.fast_mode }}", workflow)
-        self.assertIn("REQUEST_M1_CANDLES: '1000'", workflow)
-        self.assertNotIn("github.event.inputs.fast_mode == 'true' && '120' || '1000'", workflow)
+        self.assertIn("github.event.inputs.fast_mode == 'true' && '120' || '1000'", workflow)
         self.assertIn("github.event.inputs.fast_mode == 'true' && '31' || '100'", workflow)
-        self.assertIn("github.event.inputs.fast_mode == 'true' && '8' || '25'", workflow)
-        self.assertIn("github.event.inputs.fast_mode == 'true' && '0' || '3'", workflow)
+        self.assertIn("github.event.inputs.fast_mode == 'true' && '12' || '25'", workflow)
+        self.assertIn("github.event.inputs.fast_mode == 'true' && '2' || '3'", workflow)
         self.assertNotIn("select_fast_candidates.py", workflow)
         self.assertNotIn("Fetch deep data for selected candidates", workflow)
         self.assertEqual(workflow.count("python scripts/fetch_market_gateway.py"), 1)
@@ -27,6 +26,8 @@ class WorkflowRepairContractTests(unittest.TestCase):
         self.assertIn("if: success()", timing_step)
         self.assertIn("FINAL_TIMING_LIVE_BUFFER:", timing_step)
         self.assertIn("'true'", timing_step)
+        self.assertIn("REQUEST_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '120' || '1000' }}", timing_step)
+        self.assertIn("MIN_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '100' || '1000' }}", timing_step)
         fast_input = workflow.split("      fast_mode:", 1)[1].split("      no_score_mode:", 1)[0]
         self.assertIn("default: false", fast_input)
         self.assertIn("-intelligence-v5", workflow)
@@ -39,12 +40,17 @@ class WorkflowRepairContractTests(unittest.TestCase):
         self.assertIn("unittest discover -s tests -t . -v", workflow)
         compile_step = workflow.split("- name: Compile read-only analysis modules", 1)[1].split("- name:", 1)[0]
         self.assertIn("scripts/warm_final_timing.py", compile_step)
-        compile_step = workflow.split("- name: Compile read-only analysis modules", 1)[1].split("- name:", 1)[0]
-        self.assertIn("scripts/warm_final_timing.py", compile_step)
         self.assertIn("timeout-minutes: 30", workflow)
         self.assertIn("finbert-timesfm", workflow)
         self.assertIn("Acionável agora", workflow)
         self.assertIn("actionable_without_valid_timing", workflow)
+        # Fast lane: gateway seeding overlaps setup, AI modules are advisory.
+        self.assertLess(
+            workflow.index("Start gateway prewarm early (read-only)"),
+            workflow.index("actions/setup-python"),
+        )
+        self.assertIn("gateway_prewarm_started=early", workflow)
+        self.assertIn("intelligence_modules=advisory_in_fast_mode", workflow)
 
     def test_live_scan_uses_bounded_single_pair_batches_and_records_latency(self):
         fetcher = (ROOT / "scripts/fetch_market_gateway.py").read_text()
@@ -177,13 +183,12 @@ class FastMarketLaneTests(unittest.TestCase):
         self.assertEqual(cached_errors["m1"], "GATEWAY_CACHE_USED")
         self.assertFalse(cached["m1"]["candles"])
 
+        # OTC stays out of the real-FX warm/live-buffer path, but the direct
+        # uncached fast lane still serves it with market_type=OTC.
         otc_calls = []
-        otc_data, otc_errors = fetch_fast_pair(
-            "EURUSD-OTC", lambda path, **kw: (otc_calls.append(path) or {"candles": []}),
-        )
-        self.assertEqual(otc_calls, [])
-        self.assertEqual(otc_errors, {"symbol": "UNAUTHORIZED_REAL_FX_SYMBOL"})
-        self.assertEqual(otc_data, {})
+        fetch_fast_pair("EURUSD-OTC", lambda path, **kw: (otc_calls.append(path) or {"candles": []}))
+        self.assertEqual(len(otc_calls), 2)
+        self.assertTrue(all("market_type=OTC" in path for path in otc_calls))
 
     def test_fast_timing_uses_per_pair_observation_and_blocks_stale_or_incomplete(self):
         from scripts.fast_market_lane import build_fast_timing
@@ -254,8 +259,8 @@ class FastMarketLaneTests(unittest.TestCase):
             env.update({
                 "MARKET_GATEWAY_URL": "https://mock-gateway.invalid",
                 "SYMBOLS": " ".join(symbols), "FAST_TRIAGE": "true",
-                "REQUEST_M1_CANDLES": "1000", "REQUEST_M5_CANDLES": "31",
-                "MIN_M1_CANDLES": "1000", "MIN_M3_CANDLES": "30", "MIN_M5_CANDLES": "30",
+                "REQUEST_M1_CANDLES": "120", "REQUEST_M5_CANDLES": "31",
+                "MIN_M1_CANDLES": "100", "MIN_M3_CANDLES": "30", "MIN_M5_CANDLES": "25",
                 "MAX_CANDLE_AGE_SECONDS": "120", "FETCH_TIMEOUT_SECONDS": "3", "FETCH_RETRIES": "0",
                 "INCLUDE_OTC": "false", "OTC_ONLY": "false", "REQUIRE_PAYOUT": "false",
             })
