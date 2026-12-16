@@ -64,10 +64,16 @@ class SMCStructureFallbackTest(unittest.TestCase):
             score, details = SMCAnalysis.get_smc_score(data)
 
         fallback.assert_not_called()
-        self.assertEqual(score, 100)
+        self.assertEqual(score, 50.0)
         self.assertEqual(details["direction"], "NEUTRAL")
         self.assertEqual(details["direction_source"], "bos_fvg_conflict")
         self.assertEqual(details["reason"], "SMC_BOS_FVG_CONFLICT")
+
+    def test_missing_bos_fvg_is_neutral_not_zero(self):
+        score, details = SMCAnalysis.get_smc_score(self.candles(trend=0.0))
+        self.assertEqual(score, 50.0)
+        self.assertEqual(details["direction"], "NEUTRAL")
+        self.assertEqual(details["score_evidence_status"], "neutral_or_conflicted")
 
     def test_fallback_does_not_change_bos_fvg_score_and_ignores_forming_candle(self):
         closed = self.candles()
@@ -85,7 +91,7 @@ class SMCStructureFallbackTest(unittest.TestCase):
         with patch.object(SMCAnalysis, "_swing_structure_fallback", side_effect=inspect_closed):
             score, details = SMCAnalysis.get_smc_score(pd.concat([closed, forming], ignore_index=True))
 
-        self.assertEqual(score, 0)
+        self.assertEqual(score, 50.0)
         self.assertEqual(details["fvg"], 0)
         self.assertEqual(details["bos"], 0)
         self.assertEqual(details["score_direction"], "NEUTRAL")

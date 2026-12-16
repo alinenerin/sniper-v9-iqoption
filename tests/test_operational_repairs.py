@@ -25,7 +25,8 @@ class WorkflowRepairContractTests(unittest.TestCase):
         self.assertEqual(workflow.count("python scripts/fetch_market_gateway.py"), 1)
         timing_step = workflow.split("- name: Refresh final M1/M5 timing", 1)[1].split("- name:", 1)[0]
         self.assertIn("if: success()", timing_step)
-        self.assertNotIn("USE_WARM_STREAM:", timing_step)
+        self.assertIn("USE_WARM_STREAM:", timing_step)
+        self.assertIn("'true'", timing_step)
         fast_input = workflow.split("      fast_mode:", 1)[1].split("      no_score_mode:", 1)[0]
         self.assertIn("default: false", fast_input)
         self.assertIn("-intelligence-v5", workflow)
@@ -36,6 +37,8 @@ class WorkflowRepairContractTests(unittest.TestCase):
             self.assertIn(f"import numpy, pytz, pandas, requests, darts, timesfm, torch", repair)
             self.assertIn("{package}_import=OK", repair)
         self.assertIn("unittest discover -s tests -t . -v", workflow)
+        compile_step = workflow.split("- name: Compile read-only analysis modules", 1)[1].split("- name:", 1)[0]
+        self.assertIn("scripts/warm_final_timing.py", compile_step)
         self.assertIn("timeout-minutes: 30", workflow)
         self.assertIn("finbert-timesfm", workflow)
         self.assertIn("Acionável agora", workflow)
@@ -173,9 +176,12 @@ class FastMarketLaneTests(unittest.TestCase):
         self.assertFalse(cached["m1"]["candles"])
 
         otc_calls = []
-        fetch_fast_pair("EURUSD-OTC", lambda path, **kw: (otc_calls.append(path) or {"candles": []}))
-        self.assertEqual(len(otc_calls), 2)
-        self.assertTrue(all("market_type=OTC" in path for path in otc_calls))
+        otc_data, otc_errors = fetch_fast_pair(
+            "EURUSD-OTC", lambda path, **kw: (otc_calls.append(path) or {"candles": []}),
+        )
+        self.assertEqual(otc_calls, [])
+        self.assertEqual(otc_errors, {"symbol": "UNAUTHORIZED_REAL_FX_SYMBOL"})
+        self.assertEqual(otc_data, {})
 
     def test_fast_timing_uses_per_pair_observation_and_blocks_stale_or_incomplete(self):
         from scripts.fast_market_lane import build_fast_timing

@@ -100,12 +100,19 @@ class SMCAnalysis:
         last_bos = int(closed['bos'].iloc[-1])
         score = (50 if last_fvg != 0 else 0) + (50 if last_bos != 0 else 0)
         votes = [x for x in (last_fvg, last_bos) if x != 0]
+        # Missing BOS/FVG evidence is not bearish evidence. Neutralize its
+        # score instead of injecting 0/100 into the weighted fusion.
+        if not votes:
+            score = 50.0
         direction = "CALL" if votes and all(x == 1 for x in votes) else "PUT" if votes and all(x == -1 for x in votes) else "NEUTRAL"
         score_direction = direction
         direction_source = "bos_fvg" if direction in {"CALL", "PUT"} else "none"
         reason = None
         fallback = None
         if votes and direction == "NEUTRAL":
+            # Opposing structures conflict; two events are not strong aligned
+            # confluence. Give the SMC score a neutral baseline and no vote.
+            score = 50.0
             direction_source = "bos_fvg_conflict"
             reason = "SMC_BOS_FVG_CONFLICT"
         elif not votes:
@@ -118,6 +125,7 @@ class SMCAnalysis:
                 reason = "SMC_NO_DIRECTIONAL_BOS_FVG"
         details = {"fvg": last_fvg, "bos": last_bos, "direction": direction,
                    "score_direction": score_direction, "direction_source": direction_source,
+                   "score_evidence_status": "directional" if votes and direction in {"CALL", "PUT"} else "neutral_or_conflicted",
                    "closed_candles_used": len(closed), "lookahead_protected": True}
         if reason:
             details["reason"] = reason
