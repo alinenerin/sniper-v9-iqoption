@@ -24,6 +24,8 @@ class WorkflowRepairContractTests(unittest.TestCase):
         self.assertEqual(workflow.count("python scripts/fetch_market_gateway.py"), 1)
         timing_step = workflow.split("- name: Refresh final M1/M5 timing", 1)[1].split("- name:", 1)[0]
         self.assertIn("if: success()", timing_step)
+        self.assertIn("FINAL_TIMING_LIVE_BUFFER:", timing_step)
+        self.assertIn("'true'", timing_step)
         self.assertIn("REQUEST_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '120' || '1000' }}", timing_step)
         self.assertIn("MIN_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '100' || '1000' }}", timing_step)
         fast_input = workflow.split("      fast_mode:", 1)[1].split("      no_score_mode:", 1)[0]
@@ -36,10 +38,19 @@ class WorkflowRepairContractTests(unittest.TestCase):
             self.assertIn(f"import numpy, pytz, pandas, requests, darts, timesfm, torch", repair)
             self.assertIn("{package}_import=OK", repair)
         self.assertIn("unittest discover -s tests -t . -v", workflow)
+        compile_step = workflow.split("- name: Compile read-only analysis modules", 1)[1].split("- name:", 1)[0]
+        self.assertIn("scripts/warm_final_timing.py", compile_step)
         self.assertIn("timeout-minutes: 30", workflow)
         self.assertIn("finbert-timesfm", workflow)
         self.assertIn("Acionável agora", workflow)
         self.assertIn("actionable_without_valid_timing", workflow)
+        # Fast lane: gateway seeding overlaps setup, AI modules are advisory.
+        self.assertLess(
+            workflow.index("Start gateway prewarm early (read-only)"),
+            workflow.index("actions/setup-python"),
+        )
+        self.assertIn("gateway_prewarm_started=early", workflow)
+        self.assertIn("intelligence_modules=advisory_in_fast_mode", workflow)
 
     def test_live_scan_uses_bounded_single_pair_batches_and_records_latency(self):
         fetcher = (ROOT / "scripts/fetch_market_gateway.py").read_text()
@@ -172,6 +183,8 @@ class FastMarketLaneTests(unittest.TestCase):
         self.assertEqual(cached_errors["m1"], "GATEWAY_CACHE_USED")
         self.assertFalse(cached["m1"]["candles"])
 
+        # OTC stays out of the real-FX warm/live-buffer path, but the direct
+        # uncached fast lane still serves it with market_type=OTC.
         otc_calls = []
         fetch_fast_pair("EURUSD-OTC", lambda path, **kw: (otc_calls.append(path) or {"candles": []}))
         self.assertEqual(len(otc_calls), 2)
