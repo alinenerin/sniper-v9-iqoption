@@ -27,10 +27,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          read -r local_dow local_hour <<< "$(TZ=America/Sao_Paulo date '+%u %H')"
+          otc_only=false
+          if [[ "$local_dow" -ge 6 || ( "$local_dow" -le 5 && "$local_hour" -ge 16 ) ]]; then
+            otc_only=true
+          fi
           gh workflow run unified_readonly_scan.yml --repo "$REPOSITORY" --ref main \
             -f include_otc=false \
             -f symbols=ALL_AVAILABLE \
-            -f otc_only=false \
+            -f otc_only="$otc_only" \
             -f fast_mode=true \
             -f sniper_mode=false \
             -f no_score_mode=false \
