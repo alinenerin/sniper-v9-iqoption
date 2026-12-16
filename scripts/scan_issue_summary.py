@@ -1,0 +1,152 @@
+"""Build the detailed, read-only scan summary posted to the requesting issue.
+
+The summary is presentation only: it never approves, vetoes, or executes.
+It surfaces score, confirmed direction, directional votes, approval/actionable
+state, and the complete deduplicated blocking reasons for every pair so a
+blocked scan can be audited without opening the raw report artifact.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+_OK_STATUSES = {"ok", "inference_ok", "executed", "completed", "success", "ready"}
+# Advisory components are shown for transparency but labelled as such; they
+# are not, by themselves, approval gates.
+_ADVISORY = {"finbert", "news_api", "liquidity", "probability_engine",
+             "mem0_semantic", "paper_performance", "lse", "cycle_catalog"}
+
+
+def _analyses(report: dict[str, Any], book_name: str) -> list[dict[str, Any]]:
+    book = report.get(book_name) if isinstance(report, dict) else None
+    rows = book.get("analyses") if isinstance(book, dict) else None
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def _score_text(value: Any) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{float(value):.1f}"
+    return "—"
+
+
+def _vote_text(item: dict[str, Any]) -> str:
+    votes = item.get("direction_votes") if isinstance(item.get("direction_votes"), dict) else {}
+
+    def one(name: str) -> str:
+        vote = str(votes.get(name) or "").upper()
+        return vote if vote in {"CALL", "PUT"} else "—"
+
+    return f"{one('smc')}/{one('xgboost')}/{one('m5_engine')}"
+
+
+def _reasons(item: dict[str, Any]) -> list[str]:
+    reasons: list[str] = []
+    for key in ("vetoes", "actionability_reasons"):
+        values = item.get(key)
+        if isinstance(values, (list, tuple)):
+            reasons.extend(str(value) for value in values if value)
+    components = item.get("components") if isinstance(item.get("components"), dict) else {}
+    for name, component in components.items():
+        if not isinstance(component, dict):
+            continue
+        status = str(component.get("status") or "").lower()
+        if status in _OK_STATUSES:
+            continue
+        reason = component.get("reason") or status or "unavailable"
+        label = f"{name}: {reason}"
+        if name in _ADVISORY:
+            label += " (consultivo)"
+        reasons.append(label)
+    # Preserve order, drop exact duplicates (the same fact often appears in
+    # both vetoes and actionability_reasons).
+    return list(dict.fromkeys(reasons))
+
+
+def build_issue_summary(report: dict[str, Any] | None,
+                        run_url: str | None = None) -> str:
+    """Return the markdown issue comment for a scan report (never raises)."""
+    report = report if isinstance(report, dict) else {}
+    lines = ["## Resultado do Scan (somente leitura)", ""]
+
+    if not report:
+        lines += ["**Status:** falhou antes de gerar o relatório.", "",
+                  "Consulte os logs desta execução para identificar a etapa que falhou."]
+        if run_url:
+            lines += ["", f"Execução: {run_url}"]
+        return "\n".join(lines) + "\n"
+
+    # Official actionable signals first, in Aline's Muse Trading format.
+    for book_name in ("binary", "forex"):
+        for item in _analyses(report, book_name):
+            message = str(item.get("user_message") or "").strip()
+            if item.get("signal_actionable") is True and "SINAL OFICIAL" in message:
+                lines += [message, ""]
+
+    lines += [
+        f"**Modo:** {report.get('mode', 'desconhecido')}",
+        f"**Execução de operações:** permitida = {report.get('execution_allowed', 'desconhecido')}",
+        f"**Data UTC:** {report.get('timestamp_utc', 'não informada')}",
+        "",
+    ]
+
+    for book_name in ("binary", "forex"):
+        book = report.get(book_name) if isinstance(report.get(book_name), dict) else {}
+        analyses = _analyses(report, book_name)
+        lines += [f"### {book_name.upper()} — {book.get('status', 'sem status')}",
+                  f"Pares no relatório: {len(analyses)}", ""]
+        if not analyses:
+            continue
+        lines += ["| Par | Score | Direção | Votos SMC/XGB/M5 | Aprovado | Acionável |",
+                  "|---|---:|---|---|:---:|:---:|"]
+        for item in analyses:
+            direction = str(item.get("direction_confirmed") or "NEUTRAL").upper()
+            lines.append(
+                f"| {item.get('symbol', '?')} | {_score_text(item.get('score'))} | "
+                f"{direction} | {_vote_text(item)} | "
+                f"{'sim' if item.get('approved') is True else 'não'} | "
+                f"{'sim' if item.get('signal_actionable') is True else 'não'} |"
+            )
+        lines.append("")
+        blocked = [(item, _reasons(item)) for item in analyses]
+        blocked = [(item, reasons) for item, reasons in blocked if reasons]
+        if blocked:
+            lines.append("**Motivos por par:**")
+            for item, reasons in blocked:
+                lines.append(f"- **{item.get('symbol', '?')}**: {'; '.join(reasons)}")
+            lines.append("")
+
+    lines.append("**Segurança:** relatório somente leitura; nenhum comando de operação foi habilitado.")
+    if run_url:
+        lines += ["", f"Execução: {run_url}"]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("report", nargs="?", default="reports/latest_scan.json",
+                        help="Caminho do latest_scan.json (padrão: reports/latest_scan.json)")
+    parser.add_argument("--run-url", default=None, help="URL da execução no GitHub Actions")
+    parser.add_argument("--output", default=None,
+                        help="Arquivo markdown de saída (padrão: stdout)")
+    args = parser.parse_args(argv)
+
+    path = Path(args.report)
+    report: dict[str, Any] = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            report = loaded if isinstance(loaded, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            report = {}
+    summary = build_issue_summary(report, run_url=args.run_url)
+    if args.output:
+        Path(args.output).write_text(summary, encoding="utf-8")
+    else:
+        print(summary, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
