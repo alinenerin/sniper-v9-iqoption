@@ -39,6 +39,8 @@ class WorkflowRepairContractTests(unittest.TestCase):
         self.assertIn("unittest discover -s tests -t . -v", workflow)
         compile_step = workflow.split("- name: Compile read-only analysis modules", 1)[1].split("- name:", 1)[0]
         self.assertIn("scripts/warm_final_timing.py", compile_step)
+        compile_step = workflow.split("- name: Compile read-only analysis modules", 1)[1].split("- name:", 1)[0]
+        self.assertIn("scripts/warm_final_timing.py", compile_step)
         self.assertIn("timeout-minutes: 30", workflow)
         self.assertIn("finbert-timesfm", workflow)
         self.assertIn("Acionável agora", workflow)
