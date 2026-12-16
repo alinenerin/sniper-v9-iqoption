@@ -9,10 +9,14 @@ position size from pip value, breakeven rule, TP1/TP2). Nothing here
 places orders; ``execution_allowed`` is always False. The binary book is
 untouched.
 
-Calendar decision (documented): there is no scheduled-events feed wired
-into the report yet, so the news gate reports ``calendar_unavailable``
-and BLOCKS (AGUARDAR) by default -- unknown is never treated as safe.
-Set ``FOREX_NEWS_GATE=advisory`` to demote it to advisory explicitly.
+Calendar: the scan report fetches scheduled events via
+core.calendar_feed (ForexFactory/FairEconomy JSON, 1h cache) and passes
+them in; HIGH events of the pair currencies inside the protection window
+(default 30min before / 10min after, env FOREX_NEWS_BEFORE_MINUTES /
+FOREX_NEWS_AFTER_MINUTES) block with RED_NEWS_PROTECTION_WINDOW. Feed
+unavailable reports ``calendar_unavailable`` and BLOCKS (AGUARDAR) by
+default -- unknown is never treated as safe. Set
+``FOREX_NEWS_GATE=advisory`` to demote that to advisory explicitly.
 """
 from __future__ import annotations
 
@@ -189,7 +193,10 @@ def evaluate_forex_supreme(analysis: Mapping[str, Any], m1_candles, m5_candles,
     session = check_session(at)
     gate("session", session["valid"], session["reason"], session)
 
-    calendar = evaluate_calendar_risk(events, symbol, at=at)
+    calendar = evaluate_calendar_risk(
+        events, symbol, at=at,
+        before_minutes=float(os.getenv("FOREX_NEWS_BEFORE_MINUTES", "30")),
+        after_minutes=float(os.getenv("FOREX_NEWS_AFTER_MINUTES", "10")))
     news_advisory = os.getenv("FOREX_NEWS_GATE", "blocking").lower() == "advisory"
     if calendar["status"] == "calendar_unavailable":
         gate("news", news_advisory, "NEWS_CALENDAR_UNAVAILABLE_AGUARDAR", calendar)

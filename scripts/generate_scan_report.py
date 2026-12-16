@@ -687,6 +687,31 @@ def _apply_direction_veto(analysis: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+_CALENDAR_EVENTS: Any = ...
+
+
+def _calendar_events() -> Any:
+    """Scheduled events for the Forex news gate, fetched once per report.
+
+    Uses core.calendar_feed (1h cache). Returns the event list, or None
+    when the feed is unavailable/disabled so the gate stays fail-closed.
+    """
+    global _CALENDAR_EVENTS
+    if _CALENDAR_EVENTS is not ...:
+        return _CALENDAR_EVENTS
+    import os as _os
+    if _os.getenv("FOREX_CALENDAR_FEED", "on").lower() == "off":
+        _CALENDAR_EVENTS = None
+        return None
+    try:
+        from core.calendar_feed import fetch_calendar_events
+        result = fetch_calendar_events()
+        _CALENDAR_EVENTS = result["events"] if result["status"] == "ok" else None
+    except Exception:
+        _CALENDAR_EVENTS = None
+    return _CALENDAR_EVENTS
+
+
 def _analyse(market: str, symbol: str, candles: list[dict[str, Any]], observed_at: datetime,
              final_timing: dict[str, Any] | None = None,
              m5_candles: list[dict[str, Any]] | None = None,
@@ -756,7 +781,8 @@ def _analyse(market: str, symbol: str, candles: list[dict[str, Any]], observed_a
             try:
                 from core.forex_supreme import evaluate_forex_supreme
                 supreme = evaluate_forex_supreme(result, candles, m5_candles or [],
-                                                 at=observed_at)
+                                                 at=observed_at,
+                                                 events=_calendar_events())
                 result["forex_supreme"] = supreme
                 result["approved"] = supreme["approved"]
                 result["user_message"] = supreme["user_message"]
