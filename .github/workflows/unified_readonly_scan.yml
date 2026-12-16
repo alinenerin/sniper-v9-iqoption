@@ -292,7 +292,7 @@ jobs:
         env:
           MARKET_GATEWAY_URL: https://iqoption-readonly-gateway.onrender.com
           FAST_TRIAGE: 'true'
-          USE_WARM_STREAM: ${{ github.event.inputs.otc_only != 'true' && github.event.inputs.include_otc != 'true' && !contains(github.event.inputs.symbols, '-OTC') && 'true' || 'false' }}
+          FINAL_TIMING_LIVE_BUFFER: ${{ github.event.inputs.otc_only != 'true' && github.event.inputs.include_otc != 'true' && !contains(github.event.inputs.symbols, '-OTC') && 'true' || 'false' }}
           REQUEST_M1_CANDLES: '1000'
           MAX_CANDLE_AGE_SECONDS: '90'
         run: |

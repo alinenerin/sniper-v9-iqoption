@@ -57,7 +57,7 @@ def iso(ts):
     return datetime.fromtimestamp(float(ts), timezone.utc).isoformat() if ts is not None else None
 
 
-if os.getenv("USE_WARM_STREAM", "false").lower() == "true":
+if os.getenv("FINAL_TIMING_LIVE_BUFFER", "false").lower() == "true":
     query = urllib.parse.urlencode({"pairs": ",".join(symbols)})
     try:
         with urllib.request.urlopen(base + "/api/market/warm_snapshot?" + query, timeout=15) as response:
