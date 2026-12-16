@@ -687,6 +687,31 @@ def _apply_direction_veto(analysis: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+_CALENDAR_EVENTS: Any = ...
+
+
+def _calendar_events() -> Any:
+    """Scheduled events for the Forex news gate, fetched once per report.
+
+    Uses core.calendar_feed (1h cache). Returns the event list, or None
+    when the feed is unavailable/disabled so the gate stays fail-closed.
+    """
+    global _CALENDAR_EVENTS
+    if _CALENDAR_EVENTS is not ...:
+        return _CALENDAR_EVENTS
+    import os as _os
+    if _os.getenv("FOREX_CALENDAR_FEED", "on").lower() == "off":
+        _CALENDAR_EVENTS = None
+        return None
+    try:
+        from core.calendar_feed import fetch_calendar_events
+        result = fetch_calendar_events()
+        _CALENDAR_EVENTS = result["events"] if result["status"] == "ok" else None
+    except Exception:
+        _CALENDAR_EVENTS = None
+    return _CALENDAR_EVENTS
+
+
 def _analyse(market: str, symbol: str, candles: list[dict[str, Any]], observed_at: datetime,
              final_timing: dict[str, Any] | None = None,
              m5_candles: list[dict[str, Any]] | None = None,
@@ -752,6 +777,20 @@ def _analyse(market: str, symbol: str, candles: list[dict[str, Any]], observed_a
                 "closed_candle_age_seconds":forex_m5.get("closed_candle_age_seconds"),
                 "snapshot_id":bundle_snapshot_id,"read_only":True,"execution_allowed":False}
             result = _apply_direction_veto(result)
+            # Forex Supreme gates (forex book only; binary untouched).
+            try:
+                from core.forex_supreme import evaluate_forex_supreme
+                supreme = evaluate_forex_supreme(result, candles, m5_candles or [],
+                                                 at=observed_at,
+                                                 events=_calendar_events())
+                result["forex_supreme"] = supreme
+                result["approved"] = supreme["approved"]
+                result["user_message"] = supreme["user_message"]
+            except Exception as exc:  # fail-closed: never approve on error
+                result["forex_supreme"] = {"approved": False, "decision": "AGUARDAR",
+                    "reasons": [f"FOREX_SUPREME_ERROR:{type(exc).__name__}"],
+                    "read_only": True, "execution_allowed": False}
+                result["approved"] = False
             result.update(_mode_contract(result))
             return _attach_advisory_evidence(result, symbol, candles, observed_at)
         m5_candles = m5_candles if isinstance(m5_candles, list) else []
@@ -1121,7 +1160,8 @@ def main() -> int:
         "commit": os.getenv("GITHUB_SHA"), "workflow_run_id": os.getenv("GITHUB_RUN_ID"),
         "mode": "read_only", "read_only": True,
         "execution_allowed": False, "executor_enabled": False,
-        "forex": {"status": "completed" if run_forex else "not_requested", "analyses": forex},
+        "forex": {"status": "completed" if run_forex else "not_requested", "analyses": forex,
+                  "supreme_ranking": __import__("core.forex_supreme", fromlist=["rank_forex"]).rank_forex(forex) if run_forex else None},
         "binary": {"status": "completed" if run_binary else "not_requested", "analyses": binary},
         "market_data": market_data,
         "macro_data": macro_data,
