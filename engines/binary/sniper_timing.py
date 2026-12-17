@@ -86,7 +86,7 @@ def plan_official_entry(epoch: float | None = None, direction: str | None = None
 
     Formation candle is the earliest M1 boundary whose entry second is at
     least ``minimum_lead_seconds`` ahead (default from
-    core.signal_validity, 180s, never below 120s), so the signal can cover
+    core.signal_validity, 150s, never below 120s), so the signal can cover
     report -> summary -> issue -> polling -> chat delivery latency and
     never arrive expired. Expiry is the M3 close, formation + 180s.
     Read-only: execution_allowed is always False.
@@ -151,9 +151,9 @@ def plan_official_entry(epoch: float | None = None, direction: str | None = None
             from core.signal_validity import min_lead_seconds
             lead_floor = min_lead_seconds()
         except Exception:
-            lead_floor = 180.0
+            lead_floor = 150.0
     else:
-        lead_floor = max(120.0, min(300.0, float(minimum_lead_seconds)))
+        lead_floor = max(120.0, min(240.0, float(minimum_lead_seconds)))
     basis["minimum_lead_seconds"] = lead_floor
     # Earliest formation boundary with formation + exact_second >= now + lead.
     import math
