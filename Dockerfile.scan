@@ -1,34 +1,28 @@
-# Sniper v9 — imagem pronta do scan rápido: tudo já instalado.
-# O workflow só faz pull e roda; nenhuma instalação por execução.
-# Somente leitura: sem segredos na imagem, sem execução de ordens.
-FROM python:3.11-slim
+# Runtime for the read-only Binary Quant X scan workflow.
+FROM node:20-bookworm-slim AS node_runtime
+FROM python:3.11-slim-bookworm
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    ANALYSIS_ONLY=1 \
-    EXECUTION_ALLOWED=false \
-    EXECUTOR_ENABLED=false
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# libgomp1: runtime OpenMP exigido pelo XGBoost.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgomp1 ca-certificates \
+    && apt-get install -y --no-install-recommends \
+       bash ca-certificates curl git build-essential libgomp1 libatomic1 tar gzip zstd xz-utils openssh-client \
     && rm -rf /var/lib/apt/lists/*
+# JavaScript actions used by GitHub Actions require Node in the job container.
+COPY --from=node_runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=node_runtime /usr/local/bin/npm /usr/local/bin/npm
+COPY --from=node_runtime /usr/local/bin/npx /usr/local/bin/npx
+COPY --from=node_runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
+ENV PATH="/usr/local/lib/node_modules/npm/bin:$PATH"
 
-WORKDIR /app
+WORKDIR /workspace
+COPY requirements*.txt ./
+RUN python -m pip install --no-cache-dir --upgrade pip \
+    && python -m pip install --no-cache-dir -r requirements-heavy.txt \
+    && python -m pip install --no-cache-dir ta-lib \
+    && python -c "import numpy, pandas, scipy, requests, pytz, talib, xgboost, sklearn, darts, timesfm, torch, transformers, chronos; print('scan_image_dependencies=verified')"
 
-# Dependências primeiro: camada reutilizada enquanto requirements-fast.txt
-# não mudar; rebuild só quando as dependências mudarem.
-COPY requirements-fast.txt .
-RUN pip install --no-cache-dir -r requirements-fast.txt
-
-# Código do scan (o checkout do workflow pode sobrepor com a main atual;
-# a imagem garante o ambiente pronto de qualquer forma).
-COPY . .
-
-# Usuário sem privilégios; análise somente leitura.
-RUN useradd --create-home --uid 10001 sniper \
-    && chown -R sniper:sniper /app
-USER sniper
-
-CMD ["python", "-c", "import numpy, pandas, xgboost, sklearn, requests, pytz; print('sniper-scan image ready')"]
+# GitHub Actions mounts the checked-out repository as the job workspace.
