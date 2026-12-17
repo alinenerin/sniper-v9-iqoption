@@ -1,0 +1,13 @@
+# Sniper v9 — dependências do caminho rápido (fast scan), Python 3.11.
+# Somente o que o scan rápido realmente importa: análise (numpy/pandas),
+# XGBoost/scikit-learn (comitê), requests/pytz. Sem stack pesada consultiva
+# (torch/Darts/TimesFM/Chronos/transformers) — esses módulos são lazy e
+# reportam indisponível/consultivo quando ausentes, sem votar na direção.
+# Tetos evitam que uma release nova quebre o scan sozinha.
+numpy>=1.24,<3.0
+pandas>=2.0,<3.0
+scipy>=1.11,<2.0
+xgboost>=3.0,<3.3
+scikit-learn>=1.5,<2.0
+requests>=2.31,<3.0
+pytz>=2023.3
