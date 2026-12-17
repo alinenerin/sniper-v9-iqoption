@@ -12,7 +12,11 @@ AGENT_CONTRACT_VERSION = "1.0"
 
 class TradingCrewV16:
     SPECIALISTS = {
-        "darts": ("anomaly_detection", "safety"),
+        # Darts is anomaly context only: it has no direction vote and is
+        # absent from the lean scan image, so like TimesFM it is advisory
+        # and must not veto an otherwise approved signal when unavailable.
+        # A present, extreme anomaly score still hard-vetoes in fusion.
+        "darts": ("anomaly_detection", "advisory"),
         "smc": ("structure_liquidity", "fused"),
         "vsa": ("volume_pressure", "fused"),
         "finbert": ("news_sentiment", "advisory"),

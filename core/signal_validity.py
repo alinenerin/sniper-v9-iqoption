@@ -6,16 +6,18 @@ report timestamped 17:45:56 BRT (94s of lead) was delivered to Aline after
 summary/comment, the 30-45s polling interval of the delivery worker, and
 chat processing. Planning lead must cover that whole path with margin:
 
-- SIGNAL_MIN_LEAD_SECONDS (default 180, clamped [120, 300]): minimum time
-  between planning the entry and the entry second itself. 180s covers the
-  observed >94s post-report latency plus the 45s worst-case poll plus
-  margin. Env may raise it; it can never be lowered below 120s.
-- SIGNAL_PUBLICATION_MARGIN_SECONDS (default 120, clamped [60, 300]):
+- SIGNAL_MIN_LEAD_SECONDS (default 150, clamped [120, 240]): minimum time
+  between planning the entry and the entry second itself. Recalibrated
+  2026-12-17 with the ready scan image: full pipeline measured ~2min and
+  report age at publication was 1s, so post-planning delivery (summary ->
+  issue -> <=45s poll -> chat) fits in 150s with margin, while a longer
+  lead only ages the analysis. Env may raise it to 240s; never below 120s.
+- SIGNAL_PUBLICATION_MARGIN_SECONDS (default 90, clamped [60, 300]):
   at the last publication checkpoint (report write and issue summary),
   the entry must still be at least this far in the future, otherwise the
   signal is recorded as expired (SIGNAL_EXPIRED_BEFORE_DELIVERY) and is
-  never published as actionable. 120s covers poll (<=45s) + delivery
-  processing observed in the incident.
+  never published as actionable. 90s covers poll (<=45s) + delivery
+  processing with the measured 1s report age.
 - FOREX_SETUP_VALIDITY_SECONDS (default 900, clamped [300, 3600]): a Forex
   Supreme setup is valid for one M15 execution candle (900s) from
   evaluation; after that, or with less than the publication margin left,
@@ -41,11 +43,11 @@ def _clamped_env(name: str, default: float, low: float, high: float) -> float:
 
 
 def min_lead_seconds() -> float:
-    return _clamped_env("SIGNAL_MIN_LEAD_SECONDS", 180.0, 120.0, 300.0)
+    return _clamped_env("SIGNAL_MIN_LEAD_SECONDS", 150.0, 120.0, 240.0)
 
 
 def publication_margin_seconds() -> float:
-    return _clamped_env("SIGNAL_PUBLICATION_MARGIN_SECONDS", 120.0, 60.0, 300.0)
+    return _clamped_env("SIGNAL_PUBLICATION_MARGIN_SECONDS", 90.0, 60.0, 300.0)
 
 
 def forex_validity_seconds() -> float:

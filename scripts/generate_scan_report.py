@@ -50,6 +50,16 @@ M5_MIN_COMPLETED_CANDLES = 25
 # Entry confirmation/actionability keeps the original five-minute age ceiling.
 M5_BIAS_MAX_CLOSED_AGE_SECONDS = 360
 M5_ENTRY_MAX_CLOSED_AGE_SECONDS = 300
+# Confirmation validity at the planned entry second. The M5 candle must be
+# fresh (<=300s) when checked at publication, but the entry is planned
+# 150-210s ahead (lead clamp ceiling 240s + <60s formation alignment), so
+# capping age-at-entry at 300s expired almost every valid signal by
+# construction (2026-12-17: NZDUSD 80.5 unanimous CALL expired). A closed
+# M5 trend confirmation remains valid through the following M5 bucket:
+# 600s = publication freshness ceiling (300) + maximum planned lead (<300),
+# so a signal that passes publication freshness can never expire before
+# entry on this gate alone. Stale-at-publication still blocks above.
+M5_CONFIRMATION_VALIDITY_AT_ENTRY_SECONDS = 600
 M5_MAX_CLOSED_AGE_SECONDS = M5_ENTRY_MAX_CLOSED_AGE_SECONDS
 M5_DATA_UNAVAILABLE_REASONS = {
     "M5_INVALID_CANDLES", "M5_INSUFFICIENT_COMPLETED_CANDLES",
@@ -659,7 +669,8 @@ def _finalize_signal_actionability(analysis: dict[str, Any], checked_at: datetim
             if m5_age > M5_ENTRY_MAX_CLOSED_AGE_SECONDS:
                 reasons.append("M5_CLOSED_CANDLES_STALE_AT_PUBLICATION")
             lead = float(timing.get("lead_time_seconds") or 0.0)
-            if timing.get("valid") is True and m5_age + lead > M5_ENTRY_MAX_CLOSED_AGE_SECONDS:
+            m5["confirmation_age_at_entry_seconds"] = round(m5_age + lead, 3)
+            if timing.get("valid") is True and m5_age + lead > M5_CONFIRMATION_VALIDITY_AT_ENTRY_SECONDS:
                 reasons.append("M5_CONFIRMATION_EXPIRES_BEFORE_ENTRY")
 
     analysis["actionability_checked_at_utc"] = checked_at.isoformat()

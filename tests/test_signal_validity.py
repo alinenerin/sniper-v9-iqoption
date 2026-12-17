@@ -22,12 +22,13 @@ def binary_item(market="binary", entry=NOW + 180, symbol="EURGBP"):
 
 
 class LeadPlanningTest(unittest.TestCase):
-    def test_entry_lead_at_least_180_by_default(self):
+    def test_entry_lead_at_least_150_by_default(self):
         for offset in (0, 17, 42, 59):
             plan = plan_official_entry(epoch=NOW + offset, direction="PUT",
                                        score=77.8, momentum_aligned=True,
                                        stream_age_seconds=2)
-            self.assertGreaterEqual(plan["lead_time_seconds"], 180)
+            self.assertGreaterEqual(plan["lead_time_seconds"], 150)
+            self.assertLess(plan["lead_time_seconds"], 210)
             self.assertTrue(plan["valid"])
             self.assertEqual(plan["expiry_timestamp"] - plan["formation_timestamp"], 180)
 
@@ -49,14 +50,14 @@ class DeliveryValidityTest(unittest.TestCase):
         self.assertNotIn("SINAL OFICIAL", item["user_message"])
 
     def test_insufficient_margin_blocked(self):
-        # Incident shape: entry 94s ahead at report time, margin is 120s.
-        item = binary_item(entry=NOW + 94)
+        # Entry inside the 90s publication margin must not publish.
+        item = binary_item(entry=NOW + 60)
         enforce_delivery_validity([item], now_epoch=NOW)
         self.assertFalse(item["signal_actionable"])
         self.assertIn(EXPIRED_REASON, item["actionability_reasons"])
 
     def test_sufficient_margin_publishes(self):
-        item = binary_item(entry=NOW + 180)
+        item = binary_item(entry=NOW + 150)
         enforce_delivery_validity([item], now_epoch=NOW)
         self.assertTrue(item["signal_actionable"])
         self.assertIn("SINAL OFICIAL", item["user_message"])
@@ -107,7 +108,7 @@ class DeliveryValidityTest(unittest.TestCase):
 
 class SummaryPublicationTest(unittest.TestCase):
     def test_summary_never_shows_expired_official_and_labels_it(self):
-        item = binary_item(entry=NOW + 94)
+        item = binary_item(entry=NOW + 60)
         item.update({"direction_votes": {"smc": "PUT", "xgboost": "PUT",
                                          "m5_engine": "PUT"},
                      "vetoes": [], "components": {}})

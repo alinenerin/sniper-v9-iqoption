@@ -61,9 +61,23 @@ class SignalActionabilityTest(unittest.TestCase):
         self.assertFalse(analysis["signal_actionable"])
         self.assertIn("M5_CLOSED_CANDLES_STALE_AT_PUBLICATION", analysis["actionability_reasons"])
 
-    def test_m5_confirmation_that_expires_before_entry_blocks_actionability(self):
+    def test_unanimous_valid_signal_publishes_despite_m5_age(self):
+        # 2026-12-17 incident shape: unanimous CALL, M5 closed 280s before
+        # the check, entry planned ~150-210s ahead. Age at entry (<600s
+        # validity) must not expire a signal fresh at publication.
         checked_at = datetime(2026, 10, 13, 11, 0, tzinfo=timezone.utc)
         analysis = self.make_analysis(checked_at, m5_age=280)
+        analysis["direction_votes"] = {"smc": "CALL", "xgboost": "CALL",
+                                       "m5_engine": "CALL"}
+        analysis["score"] = 80.5
+        _finalize_signal_actionability(analysis, checked_at)
+        self.assertTrue(analysis["signal_actionable"], analysis["actionability_reasons"])
+        self.assertLessEqual(
+            analysis["m5_confirmation"]["confirmation_age_at_entry_seconds"], 600)
+
+    def test_m5_confirmation_beyond_validity_at_entry_blocks(self):
+        checked_at = datetime(2026, 10, 13, 11, 0, tzinfo=timezone.utc)
+        analysis = self.make_analysis(checked_at, m5_age=500)
         _finalize_signal_actionability(analysis, checked_at)
         self.assertFalse(analysis["signal_actionable"])
         self.assertIn("M5_CONFIRMATION_EXPIRES_BEFORE_ENTRY", analysis["actionability_reasons"])
