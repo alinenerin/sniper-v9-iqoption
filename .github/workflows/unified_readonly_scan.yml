@@ -87,6 +87,7 @@ jobs:
       - name: Record workflow start epoch
         run: echo "SCAN_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - name: Start gateway prewarm early (read-only)
+        if: github.event.inputs.otc_only != 'true'
         # Seeding the live buffer takes ~2min; starting it now lets it run
         # while Python/deps/tests are prepared, instead of blocking the fetch.
         continue-on-error: true
@@ -125,7 +126,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .venv
-          key: v16-python311-${{ runner.os }}-${{ hashFiles('requirements.txt', 'requirements-heavy.txt') }}-intelligence-v5
+          key: v16-python311-${{ runner.os }}-${{ hashFiles('requirements.txt', 'requirements-heavy.txt') }}-${{ github.event.inputs.fast_mode == 'true' && 'fast' || 'full' }}-intelligence-v5
       - name: Prepare Python intelligence environment
         if: steps.python-env-cache.outputs.cache-hit != 'true' && github.event.inputs.technical_test_mode != 'true'
         run: |
@@ -170,19 +171,6 @@ jobs:
           PYDEPS
           fi
           echo "verify_dependencies_seconds=$(( $(date +%s) - verify_started ))"
-      - name: Architecture guard
-        run: |
-          python audit_architecture.py
-          python audit_readonly_validation.py
-      - name: Run offline read-only contract tests
-        if: github.event.inputs.technical_test_mode != 'true'
-        env:
-          # Unit tests must exercise the ordinary path even during a sniper dispatch.
-          SNIPER_MODE: 'false'
-        run: python -m unittest discover -s tests -t . -v
-      - name: Run deterministic technical-test contracts
-        if: github.event.inputs.technical_test_mode == 'true'
-        run: python -m unittest discover -s tests -p 'test_technical_test_mode.py' -v
       - name: Warm active read-only Render/IQ Option gateway
         env:
           MARKET_GATEWAY_URL: https://iqoption-readonly-gateway.onrender.com
@@ -284,8 +272,24 @@ jobs:
           modules_started=$(date +%s.%N)
           set +e
           mkdir -p reports/module-logs
-          python scripts/run_timesfm_inference.py > reports/module-logs/timesfm.log 2>&1; r2=$?
-          python scripts/run_chronos_inference.py > reports/module-logs/chronos.log 2>&1; r6=$?
+          if [[ "${FAST_MODE,,}" == "true" ]]; then
+            python - <<'PYSKIPPED'
+          import json
+          from pathlib import Path
+          for name in ("timesfm", "chronos"):
+              payload = {"status": "skipped", "reason": "FAST_MODE_CONSULTATIVE_MODULE_SKIPPED",
+                         "role": "advisory_only", "read_only": True, "execution_allowed": False,
+                         "components": {}}
+              Path(f"reports/{name}_inference.json").write_text(json.dumps(payload, indent=2) + "\\n")
+          print("timesfm=skipped chronos=skipped reason=FAST_MODE_CONSULTATIVE_MODULE_SKIPPED")
+          PYSKIPPED
+            r2=0; r6=0
+            : > reports/module-logs/timesfm.log
+            : > reports/module-logs/chronos.log
+          else
+            python scripts/run_timesfm_inference.py > reports/module-logs/timesfm.log 2>&1; r2=$?
+            python scripts/run_chronos_inference.py > reports/module-logs/chronos.log 2>&1; r6=$?
+          fi
           python scripts/run_darts_inference.py > reports/module-logs/darts.log 2>&1 & p1=$!
           python scripts/run_finbert_inference.py > reports/module-logs/finbert.log 2>&1 & p3=$!
           python scripts/train_xgboost_inference.py > reports/module-logs/xgboost.log 2>&1 & p4=$!
@@ -298,9 +302,12 @@ jobs:
           import json, os
           from pathlib import Path
           codes = {name: int(os.environ[f"{name}_RC"]) for name in ("DARTS", "TIMESFM", "FINBERT", "XGBOOST", "M5_SHADOW", "CHRONOS")}
+          fast_mode = os.getenv("FAST_MODE", "false").lower() == "true"
           status = {"read_only": True, "execution_allowed": False,
-                    "modules": {name.lower(): {"status": "completed" if rc == 0 else "error", "exit_code": rc,
-                                                "role": "advisory" if name == "CHRONOS" else "standard"}
+                    "modules": {name.lower(): {
+                                    "status": "skipped" if fast_mode and name in {"TIMESFM", "CHRONOS"} else "completed" if rc == 0 else "error",
+                                    "exit_code": rc,
+                                    "role": "advisory_only" if name in {"TIMESFM", "CHRONOS"} else "standard"}
                                 for name, rc in codes.items()},
                     "failed_modules": [name.lower() for name, rc in codes.items() if rc != 0 and name != "CHRONOS"],
                     "advisory_failures": [name.lower() for name, rc in codes.items() if rc != 0 and name == "CHRONOS"]}
@@ -323,15 +330,6 @@ jobs:
             fi
             exit 1
           fi
-      - name: Test strict market-data contract
-        if: github.event.inputs.technical_test_mode != 'true'
-        run: python -m unittest -v test_market_data_contract.py
-      - name: Compile read-only analysis modules
-        if: github.event.inputs.technical_test_mode != 'true'
-        run: python -m py_compile shared_ai/consultation.py scripts/generate_scan_report.py scripts/sniper_mode.py scripts/record_sniper_timing.py scripts/warm_final_timing.py engines/binary/sniper_timing.py scripts/evaluate_hypothetical_expiration.py scripts/run_darts_inference.py scripts/run_timesfm_inference.py scripts/run_finbert_inference.py scripts/train_xgboost_inference.py scripts/run_m5_inference.py scripts/run_sniper_layer_b.py
-      - name: Compile dependency-free technical test lane
-        if: github.event.inputs.technical_test_mode == 'true'
-        run: python -m py_compile scripts/fetch_technical_test_data.py scripts/technical_test_mode.py
       - name: Refresh final M1/M5 timing without replacing agent evidence
         if: success() && github.event.inputs.technical_test_mode != 'true'
         env:
@@ -430,12 +428,6 @@ jobs:
             reports/sniper_step_timings.jsonl
             reports/sniper_layer_b.json
           if-no-files-found: ignore
-      - name: Run isolated sniper Layer B advisory enrichment
-        if: github.event.inputs.sniper_mode == 'true' && github.event.inputs.technical_test_mode != 'true'
-        run: |
-          layer_b_started=$(date +%s.%N)
-          python scripts/run_sniper_layer_b.py
-          python scripts/record_sniper_timing.py layer_b_advisory "$layer_b_started"
       - name: Verify fast-mode pair coverage and timing provenance
         if: github.event.inputs.fast_mode == 'true' && github.event.inputs.technical_test_mode != 'true'
         run: |
@@ -443,8 +435,12 @@ jobs:
           import json, os
           from pathlib import Path
           canonical = ['EURUSD','GBPUSD','USDJPY','AUDUSD','USDCAD','USDCHF','NZDUSD','EURGBP','EURJPY','GBPJPY']
-          requested = os.environ.get('SYMBOLS','').replace(',',' ').split()
-          expected = canonical if any(s.upper() in {'ALL','ALL_AVAILABLE','*'} for s in requested) else [s.upper() for s in requested]
+          requested = os.environ.get('SYMBOLS','').replace(',', ' ').split()
+          otc_only = os.getenv('OTC_ONLY', 'false').lower() == 'true'
+          universe = [s + '-OTC' for s in canonical] if otc_only else canonical
+          expected = universe if any(s.upper() in {'ALL','ALL_AVAILABLE','*'} for s in requested) else [
+              (s.upper() if s.upper().endswith('-OTC') else s.upper() + '-OTC') if otc_only else s.upper()
+              for s in requested]
           market = json.loads(Path('reports/market_data.json').read_text())
           timing = json.loads(Path('reports/final_timing.json').read_text())
           report = json.loads(Path('reports/latest_scan.json').read_text())
@@ -460,41 +456,6 @@ jobs:
           assert report.get('read_only') is True and report.get('execution_allowed') is False
           print(f'fast_coverage requested={len(expected)} market={len(market.get("symbols",{}))} timing={len(timing.get("symbols",{}))} analyses={len(analyses)} fresh={len(market.get("fresh_symbols",[]))} blocked={len(expected)-len(set(market.get("fresh_symbols",[])))}')
           PYFAST
-      - name: Run TradingAgents shadow committee
-        if: github.event.inputs.technical_test_mode != 'true'
-        run: python scripts/run_tradingagents_shadow.py
-      - name: Evaluate hypothetical result after expiration
-        if: github.event.inputs.technical_test_mode != 'true'
-        env:
-          # Do not spend the workflow timeout waiting for a future candle;
-          # the evaluator remains read-only and records pending_expiration when
-          # no post-decision candle exists yet.
-          PAPER_EXPIRATION_WAIT_SECONDS: 0
-        run: python scripts/evaluate_hypothetical_expiration.py
-      - name: Validate deterministic technical-test report
-        if: github.event.inputs.technical_test_mode == 'true'
-        run: |
-          python - <<'PYTESTREPORT'
-          import json, os
-          from pathlib import Path
-          report=json.loads(Path('reports/latest_scan.json').read_text())
-          expected=os.environ.get('SYMBOLS','ALL_AVAILABLE').replace(',',' ').split()
-          canonical=['EURUSD','GBPUSD','USDJPY','AUDUSD','USDCAD','USDCHF','NZDUSD','EURGBP','EURJPY','GBPJPY']
-          symbols=canonical if not expected or any(x.upper() in {'ALL','ALL_AVAILABLE','*'} for x in expected) else [x.upper() for x in expected]
-          analyses=report.get('binary',{}).get('analyses',[])
-          assert report.get('technical_test_mode') is True
-          assert report.get('read_only') is True and report.get('execution_allowed') is False
-          assert report.get('executor_enabled') is False
-          assert report.get('test_mode_contract',{}).get('official_signal') is False
-          assert {x.get('symbol') for x in analyses} == set(symbols)
-          for item in analyses:
-              assert item.get('official_signal') is False
-              assert item.get('approved') is False
-              assert item.get('signal_actionable') is False
-              assert item.get('execution_allowed') is False
-              assert item.get('score') is None
-          print('technical_test_report=VALID; official_signals=0; execution=blocked')
-          PYTESTREPORT
       - name: Validate separated read-only report
         run: |
           python - <<'PY'
@@ -620,6 +581,94 @@ jobs:
           with open('${GITHUB_STEP_SUMMARY}','a') as f: f.write('\n'.join(out)+'\n')
           print('scan_summary=published',len(rows))
           PY
+      - name: Return scan status to requesting issue
+        if: always() && github.event.inputs.request_issue != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUEST_ISSUE: ${{ github.event.inputs.request_issue }}
+        shell: bash
+        run: |
+          python scripts/scan_issue_summary.py reports/latest_scan.json \
+            --run-url "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --output "$RUNNER_TEMP/scan-comment.md"
+          gh api "repos/$GITHUB_REPOSITORY/issues/$REQUEST_ISSUE/comments" -f body="$(cat "$RUNNER_TEMP/scan-comment.md")"
+      - name: Upload immediate read-only scan result
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-result-${{ github.run_id }}
+          path: |
+            reports/latest_scan.json
+            reports/scan_summary.json
+            scan_summary.md
+            reports/live_signals.jsonl
+            reports/latest_signal.json
+            reports/sniper_timing.json
+            reports/sniper_step_timings.jsonl
+          if-no-files-found: ignore
+
+      - name: Architecture guard
+        run: |
+          python audit_architecture.py
+          python audit_readonly_validation.py
+      - name: Run offline read-only contract tests
+        if: github.event.inputs.technical_test_mode != 'true'
+        env:
+          # Unit tests must exercise the ordinary path even during a sniper dispatch.
+          SNIPER_MODE: 'false'
+        run: python -m unittest discover -s tests -t . -v
+      - name: Run deterministic technical-test contracts
+        if: github.event.inputs.technical_test_mode == 'true'
+        run: python -m unittest discover -s tests -p 'test_technical_test_mode.py' -v
+      - name: Test strict market-data contract
+        if: github.event.inputs.technical_test_mode != 'true'
+        run: python -m unittest -v test_market_data_contract.py
+      - name: Compile read-only analysis modules
+        if: github.event.inputs.technical_test_mode != 'true'
+        run: python -m py_compile shared_ai/consultation.py scripts/generate_scan_report.py scripts/sniper_mode.py scripts/record_sniper_timing.py scripts/warm_final_timing.py engines/binary/sniper_timing.py scripts/evaluate_hypothetical_expiration.py scripts/run_darts_inference.py scripts/run_timesfm_inference.py scripts/run_finbert_inference.py scripts/train_xgboost_inference.py scripts/run_m5_inference.py scripts/run_sniper_layer_b.py
+      - name: Compile dependency-free technical test lane
+        if: github.event.inputs.technical_test_mode == 'true'
+        run: python -m py_compile scripts/fetch_technical_test_data.py scripts/technical_test_mode.py
+      - name: Validate deterministic technical-test report
+        if: github.event.inputs.technical_test_mode == 'true'
+        run: |
+          python - <<'PYTESTREPORT'
+          import json, os
+          from pathlib import Path
+          report=json.loads(Path('reports/latest_scan.json').read_text())
+          expected=os.environ.get('SYMBOLS','ALL_AVAILABLE').replace(',',' ').split()
+          canonical=['EURUSD','GBPUSD','USDJPY','AUDUSD','USDCAD','USDCHF','NZDUSD','EURGBP','EURJPY','GBPJPY']
+          symbols=canonical if not expected or any(x.upper() in {'ALL','ALL_AVAILABLE','*'} for x in expected) else [x.upper() for x in expected]
+          analyses=report.get('binary',{}).get('analyses',[])
+          assert report.get('technical_test_mode') is True
+          assert report.get('read_only') is True and report.get('execution_allowed') is False
+          assert report.get('executor_enabled') is False
+          assert report.get('test_mode_contract',{}).get('official_signal') is False
+          assert {x.get('symbol') for x in analyses} == set(symbols)
+          for item in analyses:
+              assert item.get('official_signal') is False
+              assert item.get('approved') is False
+              assert item.get('signal_actionable') is False
+              assert item.get('execution_allowed') is False
+              assert item.get('score') is None
+          print('technical_test_report=VALID; official_signals=0; execution=blocked')
+          PYTESTREPORT
+      - name: Run isolated sniper Layer B advisory enrichment
+        if: github.event.inputs.sniper_mode == 'true' && github.event.inputs.technical_test_mode != 'true'
+        run: |
+          layer_b_started=$(date +%s.%N)
+          python scripts/run_sniper_layer_b.py
+          python scripts/record_sniper_timing.py layer_b_advisory "$layer_b_started"
+      - name: Run TradingAgents shadow committee
+        if: github.event.inputs.technical_test_mode != 'true'
+        run: python scripts/run_tradingagents_shadow.py
+      - name: Evaluate hypothetical result after expiration
+        if: github.event.inputs.technical_test_mode != 'true'
+        env:
+          # Do not spend the workflow timeout waiting for a future candle;
+          # the evaluator remains read-only and records pending_expiration when
+          # no post-decision candle exists yet.
+          PAPER_EXPIRATION_WAIT_SECONDS: 0
+        run: python scripts/evaluate_hypothetical_expiration.py
       - name: Upload latest scan
         uses: actions/upload-artifact@v4
         with:
@@ -638,16 +687,4 @@ jobs:
             reports/sniper_step_timings.jsonl
             reports/sniper_layer_b.json
 
-
-      - name: Return scan status to requesting issue
-        if: always() && github.event.inputs.request_issue != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REQUEST_ISSUE: ${{ github.event.inputs.request_issue }}
-        shell: bash
-        run: |
-          python scripts/scan_issue_summary.py reports/latest_scan.json \
-            --run-url "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            --output "$RUNNER_TEMP/scan-comment.md"
-          gh api "repos/$GITHUB_REPOSITORY/issues/$REQUEST_ISSUE/comments" -f body="$(cat "$RUNNER_TEMP/scan-comment.md")"
 
