@@ -326,22 +326,27 @@ if use_warm_stream:
 elif fast_triage:
     from scripts.fast_market_lane import fetch_fast_pair
     # Every authorized pair gets the same bounded, uncached M1/M5 collection.
-    # Calls remain serial because the gateway owns one IQ Option session.
-    for symbol in symbols:
-        request_started = time.perf_counter()
-        pair_data, pair_errors = fetch_fast_pair(
-            symbol, get, timeout=FETCH_TIMEOUT_SECONDS,
-            m1_count=REQUEST_M1, m5_count=REQUEST_M5,
-        )
-        collected[symbol].update(pair_data)
-        for key, reason in pair_errors.items():
-            errors[f'fast_{key}:{symbol}'] = reason
-        batch_diagnostics.append({
-            'symbols': [symbol],
-            'elapsed_seconds': round(time.perf_counter() - request_started, 3),
-            'returned_symbols': [symbol] if (pair_data.get('m1') or {}).get('candles') else [],
-            'lane': 'fast_direct_m1_m5_uncached',
-        })
+    # Calls remain serial because the gateway owns one IQ Option session
+    # (~5-8s per call), so collect M5 for every pair first and M1 last:
+    # M1 is the freshness-critical lane and must be as young and as aligned
+    # across pairs as possible when validation runs.
+    for phase_key in ('m5', 'm1'):
+        for symbol in symbols:
+            request_started = time.perf_counter()
+            pair_data, pair_errors = fetch_fast_pair(
+                symbol, get, timeout=FETCH_TIMEOUT_SECONDS,
+                m1_count=REQUEST_M1, m5_count=REQUEST_M5,
+                keys=(phase_key,),
+            )
+            collected[symbol][phase_key] = pair_data[phase_key]
+            for key, reason in pair_errors.items():
+                errors[f'fast_{key}:{symbol}'] = reason
+            batch_diagnostics.append({
+                'symbols': [symbol],
+                'elapsed_seconds': round(time.perf_counter() - request_started, 3),
+                'returned_symbols': [symbol] if (pair_data.get(phase_key) or {}).get('candles') else [],
+                'lane': f'fast_direct_{phase_key}_uncached',
+            })
 else:
     # Full mode retains the complete gateway snapshot contract per pair.
     for start in range(0, len(symbols), SNAPSHOT_BATCH_SIZE):
@@ -395,18 +400,16 @@ else:
 # A successful batch response can still be an old gateway cache. Treat stale
 # candles exactly like an empty response so the per-symbol direct endpoint is
 # attempted before the scan is rejected. Never pass stale evidence downstream.
-def fresh_enough(rows):
-    # Candle timestamps are interval starts. Evaluate the latest M1 bar from
-    # its close time so a valid recently closed candle is not rejected early.
-    latest = latest_timestamp(rows)
-    if latest is None:
-        return False
-    age_since_close = time.time() - (latest + 60.0)
-    return -2.0 <= age_since_close <= max_age
+def fresh_enough(rows, observed=None):
+    # Measure from the latest CLOSED M1 candle at observation time. The
+    # provider may append the forming candle (close in the future), which
+    # the previous latest-row check rejected as stale mid-minute.
+    from scripts.fast_market_lane import m1_fresh_enough
+    return m1_fresh_enough(rows, max_age, observed)
 
 for symbol, item in collected.items():
     rows = (item.get('m1') or {}).get('candles') or []
-    if rows and not fresh_enough(rows):
+    if rows and not fresh_enough(rows, (item.get('m1') or {}).get('observed_timestamp')):
         errors[f'stale_batch:{symbol}'] = 'STALE_SNAPSHOT:FORCED_DIRECT_REFRESH'
         for key in ('m1', 'm3', 'm5'):
             item[key] = {'candles': [], 'source': 'STALE_BATCH_REJECTED',
@@ -515,6 +518,7 @@ for symbol, item in collected.items():
         pair_errors.append(f'CANDLES_INCOMPLETE:M5:{len(m5_rows)}<{MIN_M5}')
     single_validation = validate_snapshot_freshness(
         {symbol: {'m1': item.get('m1'), 'm5': item.get('m5')}},
+        now=(item.get('m1') or {}).get('observed_timestamp'),
         max_m1_age_seconds=max_age, max_m5_close_age_seconds=360,
         max_m1_skew_seconds=120, max_m5_skew_seconds=300,
         min_m5_closed=MIN_M5)
