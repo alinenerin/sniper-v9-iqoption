@@ -36,6 +36,23 @@ def _sorted_valid(rows: list[dict[str, Any]]) -> list[tuple[float, dict[str, Any
     return sorted((ts, row) for row in rows if (ts := _timestamp(row)) is not None)
 
 
+def m1_fresh_enough(rows: Any, max_age_seconds: float, observed: float | None = None) -> bool:
+    """True when the latest CLOSED M1 candle was fresh at observation time.
+
+    The provider may include the still-forming candle as the last row; its
+    close lies in the future, so measuring from the latest row rejected
+    every pair fetched mid-minute as stale. Freshness is therefore measured
+    from the latest closed candle's close, at the moment the pair was
+    observed (serial gateway calls make end-of-fetch wall clock unfair to
+    the first pairs fetched).
+    """
+    now = time.time() if observed is None else float(observed)
+    closed = [ts for ts, _ in _sorted_valid(_rows(rows)) if ts + 60 <= now]
+    if not closed:
+        return False
+    return 0.0 <= now - (closed[-1] + 60) <= float(max_age_seconds)
+
+
 def fetch_fast_pair(
     symbol: str,
     get: Callable[..., dict[str, Any]],
@@ -43,6 +60,7 @@ def fetch_fast_pair(
     timeout: float = 8,
     m1_count: int = 120,
     m5_count: int = 31,
+    keys: tuple[str, ...] = ("m1", "m5"),
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Fetch only uncached M1/M5 candles, sequentially, for one symbol."""
     market_type = "OTC" if str(symbol).upper().endswith("-OTC") else "REAL"
@@ -57,7 +75,7 @@ def fetch_fast_pair(
         "quote_metadata": {"source": "NOT_REQUESTED_FAST_LANE", "read_only": True},
     }
     errors: dict[str, str] = {}
-    for key, interval, count in (("m1", 60, int(m1_count)), ("m5", 300, int(m5_count))):
+    for key, interval, count in (item for item in (("m1", 60, int(m1_count)), ("m5", 300, int(m5_count))) if item[0] in keys):
         path = "/api/market/candles?" + urllib.parse.urlencode({
             "symbol": symbol, "interval": interval, "count": count,
             "market_type": market_type, "cache": "false", "fresh": "true",
