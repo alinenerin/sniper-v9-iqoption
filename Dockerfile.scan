@@ -1,28 +1,40 @@
-# Runtime for the read-only Binary Quant X scan workflow.
+# Sniper v9 — imagem pronta do scan rápido: tudo já instalado.
+# O workflow só faz pull e roda; nenhuma instalação por execução.
+# Somente leitura: sem segredos na imagem, sem execução de ordens.
+# Node é mantido apenas porque actions JavaScript (checkout etc.)
+# rodam dentro do container do job no GitHub Actions.
 FROM node:20-bookworm-slim AS node_runtime
-FROM python:3.11-slim-bookworm
+FROM python:3.11-slim
 
-ENV DEBIAN_FRONTEND=noninteractive \
-    PYTHONDONTWRITEBYTECODE=1 \
+ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_NO_CACHE_DIR=1 \
+    ANALYSIS_ONLY=1 \
+    EXECUTION_ALLOWED=false \
+    EXECUTOR_ENABLED=false
 
+# libgomp1: runtime OpenMP exigido pelo XGBoost.
+# curl/git/bash: usados pelos steps do workflow dentro do container.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       bash ca-certificates curl git build-essential libgomp1 libatomic1 tar gzip zstd xz-utils openssh-client \
+       bash ca-certificates curl git libgomp1 \
     && rm -rf /var/lib/apt/lists/*
-# JavaScript actions used by GitHub Actions require Node in the job container.
 COPY --from=node_runtime /usr/local/bin/node /usr/local/bin/node
-COPY --from=node_runtime /usr/local/bin/npm /usr/local/bin/npm
-COPY --from=node_runtime /usr/local/bin/npx /usr/local/bin/npx
-COPY --from=node_runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
-ENV PATH="/usr/local/lib/node_modules/npm/bin:$PATH"
 
 WORKDIR /workspace
-COPY requirements*.txt ./
-RUN python -m pip install --no-cache-dir --upgrade pip \
-    && python -m pip install --no-cache-dir -r requirements-heavy.txt \
-    && python -m pip install --no-cache-dir ta-lib \
-    && python -c "import numpy, pandas, scipy, requests, pytz, talib, xgboost, sklearn, darts, timesfm, torch, transformers, chronos; print('scan_image_dependencies=verified')"
 
-# GitHub Actions mounts the checked-out repository as the job workspace.
+# Dependências enxutas do caminho rápido, instaladas na imagem.
+# Sem stack pesada consultiva (torch/Darts/TimesFM/Chronos/transformers)
+# e sem TA-Lib: esses módulos são lazy e reportam indisponível/consultivo.
+COPY requirements-fast.txt /tmp/requirements-fast.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-fast.txt \
+    && python -c "import numpy, pandas, scipy, xgboost, sklearn, requests, pytz; print('sniper-scan image ready')"
+
+# Usuário sem privilégios; análise somente leitura.
+# O código não é copiado para a imagem: o workflow monta o checkout
+# da main como workspace, mantendo a imagem pequena e atual.
+RUN useradd --create-home --uid 10001 sniper \
+    && chown sniper:sniper /workspace
+USER sniper
+
+CMD ["python", "-c", "import numpy, pandas, xgboost, sklearn, requests, pytz; print('sniper-scan image ready')"]
