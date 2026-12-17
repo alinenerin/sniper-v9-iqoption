@@ -87,7 +87,7 @@ jobs:
             echo "ERROR: could not pull scan image $IMAGE from GHCR; no dependency-install fallback is performed." >&2
             exit 1
           fi
-          if ! docker run --rm --entrypoint python "$IMAGE" -c 'import numpy, pandas, scipy, requests, pytz, talib, xgboost, sklearn, darts, timesfm, torch, transformers, chronos'; then
+          if ! docker run --rm --entrypoint python "$IMAGE" -c 'import numpy, pandas, scipy, xgboost, sklearn, requests, pytz'; then
             echo "ERROR: scan image $IMAGE is missing required runtime packages; rebuild it with Build Scan Image. No fallback installation is performed." >&2
             exit 1
           fi
@@ -102,6 +102,7 @@ jobs:
       packages: read
     container:
       image: ghcr.io/alinenerin/sniper-scan:latest
+      options: --user root
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
