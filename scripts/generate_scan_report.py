@@ -689,6 +689,37 @@ def _finalize_signal_actionability(analysis: dict[str, Any], checked_at: datetim
             if timing.get("valid") is True and m5_age + lead > M5_CONFIRMATION_VALIDITY_AT_ENTRY_SECONDS:
                 reasons.append("M5_CONFIRMATION_EXPIRES_BEFORE_ENTRY")
 
+    inconsistency = analysis.get("inconsistency_veto")
+    if (market in {"binary", "otc"} and isinstance(inconsistency, dict)
+            and inconsistency.get("vetoed") is True
+            and inconsistency.get("would_have_been_approved") is True):
+        # The veto already removed approval in _analyse; repeat it here so
+        # no finalize path can resurrect the official signal, surface the
+        # stable code in the summary reasons, and complete the shadow
+        # record with the planned timing for later outcome measurement.
+        analysis["approved"] = False
+        code = str(inconsistency.get("code")
+                   or "INCONSISTENCY_OPPOSING_MARUBOZU_MOMENTUM")
+        reasons.append(code)
+        shadow = inconsistency.get("shadow")
+        if isinstance(shadow, dict):
+            entry_timing = analysis.get("entry_timing") or {}
+            expiration = analysis.get("expiration") or {}
+            shadow["planned_entry_timestamp_utc"] = (
+                entry_timing.get("entry_at_utc")
+                or expiration.get("entry_timestamp_utc"))
+            shadow["planned_expiry_timestamp_utc"] = (
+                entry_timing.get("expiry_at_utc")
+                or expiration.get("expected_timestamp_utc"))
+            shadow["planned_entry_timing"] = entry_timing or None
+            other_reasons = [reason for reason in reasons
+                             if reason not in {"OFFICIAL_ANALYSIS_NOT_APPROVED", code}]
+            shadow["would_have_been_actionable"] = not other_reasons
+            shadow["outcome_status"] = (
+                "pending_expiration" if timing.get("valid") is True
+                else "pending_entry_timing")
+            shadow["hypothetical_result"] = None
+
     analysis["actionability_checked_at_utc"] = checked_at.isoformat()
     analysis["actionability_reasons"] = list(dict.fromkeys(reasons))
     analysis["signal_actionable"] = not analysis["actionability_reasons"]
@@ -714,6 +745,75 @@ def _apply_direction_veto(analysis: dict[str, Any]) -> dict[str, Any]:
     result['vetoes'] = vetoes
     result['direction_reason'] = 'DIRECTION_UNCONFIRMED'
     return result
+
+
+def _apply_inconsistency_veto(analysis: dict[str, Any],
+                              candles: list[dict[str, Any]],
+                              observed_at: datetime) -> dict[str, Any]:
+    """Block an official binary/OTC signal on positive inconsistency only.
+
+    Authorized 2026-12-18 (AUDUSD PUT loss): a relevant marubozu opposite
+    to the direction on the last closed M1 candle TOGETHER WITH short
+    momentum (3 and 5 closed candles) against the direction vetoes an
+    otherwise approved signal. Missing/insufficient evidence never blocks.
+    The blocked signal is recorded in shadow (outcome pending, never
+    fabricated) so emitted-vs-blocked assertividade can be measured.
+    Forex is untouched: this only runs on the binary/OTC lane.
+    """
+    market = str(analysis.get("market") or "").lower()
+    if market not in {"binary", "otc"}:
+        return analysis
+    direction = str(analysis.get("direction_calculated")
+                    or analysis.get("direction_confirmed") or "").upper()
+    would_have_been_approved = analysis.get("approved") is True
+    try:
+        from core.inconsistency_veto import evaluate_inconsistency_veto
+        from market_data_contract import closed_candles
+        closed = closed_candles(candles, 60, now=observed_at.timestamp())
+        evidence = evaluate_inconsistency_veto(closed, direction)
+    except Exception as exc:  # evidence unavailable must never block
+        evidence = {
+            "vetoed": False, "code": None, "status": "unavailable",
+            "reason": type(exc).__name__, "direction": direction or None,
+            "marubozu": None, "momentum_3": None, "momentum_5": None,
+            "candles_used": 0, "read_only": True, "execution_allowed": False,
+        }
+    shadow = None
+    if evidence.get("vetoed") is True:
+        shadow = {
+            "lane": "shadow",
+            "code": evidence.get("code"),
+            "would_have_been_approved": would_have_been_approved,
+            "would_have_been_actionable": None,
+            "direction": direction,
+            "score": analysis.get("score"),
+            "marubozu": evidence.get("marubozu"),
+            "momentum_3": evidence.get("momentum_3"),
+            "momentum_5": evidence.get("momentum_5"),
+            "planned_entry_timestamp_utc": None,
+            "planned_expiry_timestamp_utc": None,
+            "planned_entry_timing": None,
+            "outcome_status": "pending_entry_timing",
+            "hypothetical_result": None,
+            "read_only": True,
+            "execution_allowed": False,
+        }
+    analysis["inconsistency_veto"] = {
+        **evidence,
+        "would_have_been_approved": would_have_been_approved,
+        "shadow": shadow,
+    }
+    if evidence.get("vetoed") is True and would_have_been_approved:
+        code = str(evidence.get("code")
+                   or "INCONSISTENCY_OPPOSING_MARUBOZU_MOMENTUM")
+        vetoes = [str(v) for v in (analysis.get("vetoes") or [])]
+        if code not in vetoes:
+            vetoes.append(code)
+        analysis["vetoes"] = vetoes
+        analysis["explanation"] = "; ".join(vetoes)
+        analysis["approved"] = False
+        analysis["signal_actionable"] = False
+    return analysis
 
 
 _CALENDAR_EVENTS: Any = ...
@@ -979,6 +1079,11 @@ def _analyse(market: str, symbol: str, candles: list[dict[str, Any]], observed_a
             **_analysis_timing(market, direction_report_fields, candles, observed_at, final_m1_timing),
         }
         result = _apply_direction_veto(result)
+        # Inconsistency veto (binary/OTC only): opposing marubozu + short
+        # momentum against the direction blocks an otherwise approved
+        # official signal and records it in shadow. Applied before the
+        # mode contract so neither score mode can bypass it.
+        result = _apply_inconsistency_veto(result, candles, observed_at)
         if market == "otc":
             direction = result.get("direction_calculated")
             result["shadow_policy"] = _shadow_policy(market, result.get("score"), direction, candles)

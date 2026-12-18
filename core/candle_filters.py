@@ -4,7 +4,9 @@ Marubozu / wick-rejection / EMA-cascade / payout checks come from
 ``trader-analysis-api`` (``core/sniper_filters.py``). They are measured
 evidence only: nothing here approves, vetoes, or scores a signal. The scan
 report attaches the structured output per analysis so its predictive value
-can be measured before any of it is promoted to a gate.
+can be measured. Since 2026-12-18 the marubozu detection also feeds the
+separate inconsistency veto in ``core.inconsistency_veto`` (opposing
+marubozu plus opposing short momentum); this module itself stays advisory.
 
 Pure functions over plain candle dicts (open/high/low/close), no I/O,
 read-only, ``execution_allowed`` is always False.
