@@ -37,7 +37,8 @@ class LatestScanComparisonContract(unittest.TestCase):
         final_timestamp = observed_at.timestamp() - 60
         fields = _analysis_timing(
             "binary", {}, [{"timestamp": candle_timestamp, "close": 1.0}], observed_at,
-            {"final_completed_timestamp": final_timestamp, "read_only": True, "cache_used": False},
+            {"final_completed_timestamp": final_timestamp, "read_only": True, "cache_used": False,
+             "source": "IQ_OPTION_HISTORICAL", "closed_candle_age_seconds": 0.0},
         )
         timing = fields["candle_timing"]
         self.assertEqual(timing["source"], "READONLY_GATEWAY_DIRECT_PER_SYMBOL_NO_CACHE")

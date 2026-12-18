@@ -19,6 +19,9 @@ class SignalActionabilityTest(unittest.TestCase):
                 "source": timing_source,
                 "cache_used": cache_used,
                 "last_candle_timestamp_utc": _iso(m1_start),
+                # Age stamped at fetch/observation; actionability re-checks
+                # the candle age at publication separately.
+                "closed_candle_age_seconds": 30.0,
             },
             "m5_confirmation": {
                 "confirmed": m5_confirmed,
