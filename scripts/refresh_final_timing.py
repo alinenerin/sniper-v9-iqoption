@@ -22,13 +22,15 @@ M5_INTERVAL_SECONDS = 300
 M5_MIN_CLOSED = 25
 M5_ENTRY_MAX_AGE_SECONDS = 300
 M5_REQUEST_COUNT = 40
+DIRECT_SOURCE = "READONLY_GATEWAY_DIRECT_PER_SYMBOL_NO_CACHE"
 out = {"observed_at_utc": datetime.now(timezone.utc).isoformat(),
-       "symbols": {}, "source": "READONLY_GATEWAY_DIRECT_PER_SYMBOL_NO_CACHE",
+       "symbols": {}, "source": DIRECT_SOURCE,
        "read_only": True, "execution_allowed": False, "cache_used": False}
 
 
 def request_candles(symbol, interval, count):
     query = urllib.parse.urlencode({"symbol": symbol, "interval": interval, "count": count,
+                                    "market_type": "OTC" if symbol.upper().endswith("-OTC") else "REAL",
                                     "cache": "false", "fresh": "true"})
     with urllib.request.urlopen(base + "/api/market/candles?" + query, timeout=30) as response:
         payload = json.load(response)
@@ -36,6 +38,15 @@ def request_candles(symbol, interval, count):
         raise ValueError("INVALID_GATEWAY_PAYLOAD")
     rows = payload.get("candles") or []
     return payload, rows if isinstance(rows, list) else []
+
+
+def provider_provenance_error(payload):
+    """Reject a direct response the gateway itself marks cached/stale."""
+    if payload.get("cache_used") is True:
+        return "GATEWAY_CACHE_USED"
+    if payload.get("fresh") is False or payload.get("stale") is True:
+        return "GATEWAY_REPORTED_STALE_DATA"
+    return None
 
 
 def valid_timestamp_rows(rows):
@@ -57,7 +68,11 @@ def iso(ts):
     return datetime.fromtimestamp(float(ts), timezone.utc).isoformat() if ts is not None else None
 
 
-if os.getenv("FINAL_TIMING_LIVE_BUFFER", "false").lower() == "true":
+# The warm live-stream buffer only covers real FX (fetch raises
+# WARM_STREAM_REAL_FX_ONLY for OTC). OTC symbols must use the direct
+# per-symbol uncached lane below, with the same freshness ceilings.
+if (os.getenv("FINAL_TIMING_LIVE_BUFFER", "false").lower() == "true"
+        and not any(symbol.upper().endswith("-OTC") for symbol in symbols)):
     query = urllib.parse.urlencode({"pairs": ",".join(symbols)})
     try:
         with urllib.request.urlopen(base + "/api/market/warm_snapshot?" + query, timeout=15) as response:
@@ -87,6 +102,9 @@ for symbol in symbols:
     # M1 keeps its existing fail-fast contract: its timing is required to
     # report any currently usable entry window.
     m1_payload, m1_rows = request_candles(symbol, 60, 120)
+    provenance_error = provider_provenance_error(m1_payload)
+    if provenance_error:
+        raise RuntimeError(f"FINAL_TIMING_{provenance_error}:{symbol}")
     observed_m1 = time.time()
     m1_rows_sorted = valid_timestamp_rows(m1_rows)
     m1_closed = [(ts, row) for ts, row in m1_rows_sorted if ts + 60 <= observed_m1]
@@ -98,7 +116,9 @@ for symbol in symbols:
     m1_age = max(0.0, observed_m1 - (final_m1_ts + 60))
     symbol_payload = {
         "m1": {"candles": [row for _, row in m1_rows_sorted],
-               "source": m1_payload.get("source"), "status": "ok", "reason": None,
+               "source": DIRECT_SOURCE, "provider_source": m1_payload.get("source"),
+               "provider_cache_used": m1_payload.get("cache_used"),
+               "status": "ok", "reason": None,
                "read_only": True, "cache_used": False,
                "observed_at_utc": iso(observed_m1), "observed_timestamp": observed_m1,
                "final_completed_candle": final_m1,
@@ -117,6 +137,10 @@ for symbol in symbols:
         m5_attempts += 1
         try:
             m5_payload, m5_rows = request_candles(symbol, M5_INTERVAL_SECONDS, M5_REQUEST_COUNT)
+            provenance_error = provider_provenance_error(m5_payload)
+            if provenance_error:
+                m5_error = provenance_error
+                m5_payload, m5_rows = None, []
         except Exception as exc:
             m5_error = f"M5_FETCH_FAILED:{type(exc).__name__}"
             m5_payload, m5_rows = None, []
@@ -146,7 +170,9 @@ for symbol in symbols:
 
     symbol_payload["m5"] = {
         "candles": [row for _, row in closed],
-        "source": (m5_payload or {}).get("source"),
+        "source": DIRECT_SOURCE,
+        "provider_source": (m5_payload or {}).get("source"),
+        "provider_cache_used": (m5_payload or {}).get("cache_used"),
         "status": m5_status,
         "reason": m5_reason,
         "provider_candles_received": len(m5_rows),

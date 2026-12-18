@@ -94,7 +94,14 @@ def _final_timing_verified(payload: Any, max_closed_age_seconds: float) -> bool:
     if payload.get("status", "ok") != "ok":
         return False
     if payload.get("cache_used") is False:
-        return True
+        # Direct uncached lane (the only lane available to OTC symbols,
+        # which have no warm live-stream buffer): the producer fetched
+        # per-symbol with cache=false/fresh=true and stamped the closed
+        # candle age at observation. Require that age within the same
+        # freshness ceiling as every other lane; missing/stale age is
+        # unverified. Actionability re-checks age at publication time.
+        closed_age = _numeric(payload.get("closed_candle_age_seconds"))
+        return closed_age is not None and 0.0 <= closed_age <= max_closed_age_seconds
     if payload.get("source") != LIVE_BUFFER_SOURCE or payload.get("cache_used") is not True:
         return False
     if payload.get("stream_fresh") is not True:
@@ -522,7 +529,16 @@ def _analysis_timing(market: str, result: dict[str, Any], candles: list[dict[str
                       and _final_timing_verified(final_payload, FINAL_M1_MAX_AGE_SECONDS))
     timing = _timing_fields(candles, observed_at, final_ts if final_verified else None)
     if final_verified:
-        timing["source"] = final_payload.get("source") or DIRECT_FINAL_SOURCE
+        # Canonical lane label, not the gateway's own source string: the
+        # direct OTC lane reports a provider source (e.g. historical
+        # candles) that never matched the actionability whitelist, so
+        # every OTC pair was FINAL_M1_TIMING_UNVERIFIED even when fresh
+        # (2026-12-17 proof: AUDUSD-OTC/GBPUSD-OTC unanimous, blocked).
+        # The provider string is preserved separately for audit.
+        timing["source"] = (LIVE_BUFFER_SOURCE
+                            if final_payload.get("cache_used") is True
+                            else DIRECT_FINAL_SOURCE)
+        timing["provider_source"] = final_payload.get("source")
         timing["cache_used"] = final_payload.get("cache_used") is True
         timing["stream_fresh"] = final_payload.get("stream_fresh") is True
         timing["stream_update_age_seconds"] = final_payload.get("stream_update_age_seconds")
@@ -874,7 +890,9 @@ def _analyse(market: str, symbol: str, candles: list[dict[str, Any]], observed_a
             })
             m5_evidence = _m5_confirmation_evidence(
                 final_m5_rows, m5_direction, entry_observed_at, final_m5_snapshot_id,
-                source=f"final_timing.json:m5:{final_m5_payload.get('source') or DIRECT_FINAL_SOURCE}",
+                source=("final_timing.json:m5:" + (LIVE_BUFFER_SOURCE
+                        if final_m5_payload.get("cache_used") is True
+                        else DIRECT_FINAL_SOURCE)),
             )
             m5_evidence["analysis_snapshot_id"] = bundle_snapshot_id
             m5_evidence["timing_snapshot_id"] = final_m5_snapshot_id
