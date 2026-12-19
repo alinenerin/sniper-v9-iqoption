@@ -10,6 +10,8 @@ concurrency:
   cancel-in-progress: true
 
 on:
+  schedule:
+    - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
       include_otc:
@@ -63,6 +65,72 @@ on:
         type: string
 
 jobs:
+  resolve-scan-inputs:
+    runs-on: ubuntu-latest
+    outputs:
+      include_otc: ${{ steps.resolve.outputs.include_otc }}
+      symbols: ${{ steps.resolve.outputs.symbols }}
+      otc_only: ${{ steps.resolve.outputs.otc_only }}
+      fast_mode: ${{ steps.resolve.outputs.fast_mode }}
+      technical_test_mode: ${{ steps.resolve.outputs.technical_test_mode }}
+      sniper_mode: ${{ steps.resolve.outputs.sniper_mode }}
+      no_score_mode: ${{ steps.resolve.outputs.no_score_mode }}
+      market: ${{ steps.resolve.outputs.market }}
+      request_issue: ${{ steps.resolve.outputs.request_issue }}
+    steps:
+      - name: Resolve scheduled or dispatched scan inputs
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_INCLUDE_OTC: ${{ github.event.inputs.include_otc }}
+          INPUT_SYMBOLS: ${{ github.event.inputs.symbols }}
+          INPUT_OTC_ONLY: ${{ github.event.inputs.otc_only }}
+          INPUT_FAST_MODE: ${{ github.event.inputs.fast_mode }}
+          INPUT_TECHNICAL_TEST_MODE: ${{ github.event.inputs.technical_test_mode }}
+          INPUT_SNIPER_MODE: ${{ github.event.inputs.sniper_mode }}
+          INPUT_NO_SCORE_MODE: ${{ github.event.inputs.no_score_mode }}
+          INPUT_MARKET: ${{ github.event.inputs.market }}
+          INPUT_REQUEST_ISSUE: ${{ github.event.inputs.request_issue }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            read -r local_dow local_hour <<< "$(TZ=America/Sao_Paulo date '+%u %H')"
+            otc_only=false
+            if [[ "$local_dow" -ge 6 || ( "$local_dow" -le 5 && "$local_hour" -ge 16 ) ]]; then
+              otc_only=true
+            fi
+            include_otc=false
+            symbols=ALL_AVAILABLE
+            fast_mode=true
+            technical_test_mode=false
+            sniper_mode=false
+            no_score_mode=false
+            market=unified
+            request_issue=5
+          else
+            include_otc="${INPUT_INCLUDE_OTC:-false}"
+            symbols="${INPUT_SYMBOLS:-ALL_AVAILABLE}"
+            otc_only="${INPUT_OTC_ONLY:-false}"
+            fast_mode="${INPUT_FAST_MODE:-false}"
+            technical_test_mode="${INPUT_TECHNICAL_TEST_MODE:-false}"
+            sniper_mode="${INPUT_SNIPER_MODE:-false}"
+            no_score_mode="${INPUT_NO_SCORE_MODE:-false}"
+            market="${INPUT_MARKET:-binary}"
+            request_issue="${INPUT_REQUEST_ISSUE:-}"
+          fi
+          {
+            printf 'include_otc=%s\n' "$include_otc"
+            printf 'symbols=%s\n' "$symbols"
+            printf 'otc_only=%s\n' "$otc_only"
+            printf 'fast_mode=%s\n' "$fast_mode"
+            printf 'technical_test_mode=%s\n' "$technical_test_mode"
+            printf 'sniper_mode=%s\n' "$sniper_mode"
+            printf 'no_score_mode=%s\n' "$no_score_mode"
+            printf 'market=%s\n' "$market"
+            printf 'request_issue=%s\n' "$request_issue"
+          } >> "$GITHUB_OUTPUT"
+
   verify-scan-image:
     runs-on: ubuntu-latest
     permissions:
@@ -94,7 +162,7 @@ jobs:
           echo "scan_image_available=$IMAGE; required_runtime_imports=OK"
 
   unified-scan:
-    needs: verify-scan-image
+    needs: [verify-scan-image, resolve-scan-inputs]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -109,17 +177,18 @@ jobs:
     timeout-minutes: 30
     env:
       ANALYSIS_ONLY: '1'
+      SIGNAL_MIN_LEAD_SECONDS: '240'
       EXECUTION_ALLOWED: 'false'
       EXECUTOR_ENABLED: 'false'
-      INCLUDE_OTC: ${{ github.event.inputs.include_otc }}
-      OTC_ONLY: ${{ github.event.inputs.otc_only }}
-      SYMBOLS: ${{ github.event.inputs.symbols }}
-      MARKET: ${{ github.event.inputs.market }}
-      FAST_MODE: ${{ github.event.inputs.fast_mode }}
-      TECHNICAL_TEST_MODE: ${{ github.event.inputs.technical_test_mode }}
-      SNIPER_MODE: ${{ github.event.inputs.sniper_mode }}
-      NO_SCORE_MODE: ${{ github.event.inputs.no_score_mode }}
-      REQUEST_ISSUE: ${{ github.event.inputs.request_issue }}
+      INCLUDE_OTC: ${{ needs.resolve-scan-inputs.outputs.include_otc }}
+      OTC_ONLY: ${{ needs.resolve-scan-inputs.outputs.otc_only }}
+      SYMBOLS: ${{ needs.resolve-scan-inputs.outputs.symbols }}
+      MARKET: ${{ needs.resolve-scan-inputs.outputs.market }}
+      FAST_MODE: ${{ needs.resolve-scan-inputs.outputs.fast_mode }}
+      TECHNICAL_TEST_MODE: ${{ needs.resolve-scan-inputs.outputs.technical_test_mode }}
+      SNIPER_MODE: ${{ needs.resolve-scan-inputs.outputs.sniper_mode }}
+      NO_SCORE_MODE: ${{ needs.resolve-scan-inputs.outputs.no_score_mode }}
+      REQUEST_ISSUE: ${{ needs.resolve-scan-inputs.outputs.request_issue }}
       LSE_API_KEY: ${{ secrets.LSE_API_KEY }}
       MEM0_API_KEY: ${{ secrets.MEM0_API_KEY }}
     steps:
@@ -127,7 +196,7 @@ jobs:
       - name: Record workflow start epoch
         run: echo "SCAN_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - name: Start gateway prewarm early (read-only)
-        if: github.event.inputs.otc_only != 'true'
+        if: needs.resolve-scan-inputs.outputs.otc_only != 'true'
         # Seeding the live buffer takes ~2min; starting it now lets it run
         # while Python/deps/tests are prepared, instead of blocking the fetch.
         continue-on-error: true
@@ -139,7 +208,7 @@ jobs:
             || echo 'gateway_prewarm=deferred; fetch step will warm again'
           echo 'gateway_prewarm_started=early; read_only=true'
       - name: Validate technical test mode inputs
-        if: github.event.inputs.technical_test_mode == 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode == 'true'
         run: |
           python - <<'PYTESTMODE'
           import os
@@ -152,7 +221,7 @@ jobs:
           print('technical_test_mode_inputs=valid; read_only=true; execution_allowed=false')
           PYTESTMODE
       - name: Validate and prepare isolated sniper inputs before gateway calls
-        if: github.event.inputs.sniper_mode == 'true'
+        if: needs.resolve-scan-inputs.outputs.sniper_mode == 'true'
         run: python scripts/sniper_mode.py
       - name: Warm active read-only Render/IQ Option gateway
         env:
@@ -171,18 +240,18 @@ jobs:
           echo 'Gateway did not reach connected state; stopping before market-data fetch.' >&2
           exit 1
       - name: Fetch live market data from active read-only gateway
-        if: github.event.inputs.technical_test_mode != 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         env:
           MARKET_GATEWAY_URL: https://iqoption-readonly-gateway.onrender.com
-          FAST_TRIAGE: ${{ github.event.inputs.fast_mode }}
-          USE_WARM_STREAM: ${{ github.event.inputs.otc_only != 'true' && github.event.inputs.include_otc != 'true' && !contains(github.event.inputs.symbols, '-OTC') && 'true' || 'false' }}
-          REQUEST_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '120' || '1000' }}
-          REQUEST_M5_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '31' || '100' }}
-          MIN_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '100' || '1000' }}
-          MIN_M5_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '25' || '30' }}
-          MAX_CANDLE_AGE_SECONDS: ${{ github.event.inputs.fast_mode == 'true' && '90' || '120' }}
-          FETCH_TIMEOUT_SECONDS: ${{ github.event.inputs.fast_mode == 'true' && '12' || '25' }}
-          FETCH_RETRIES: ${{ github.event.inputs.fast_mode == 'true' && '2' || '3' }}
+          FAST_TRIAGE: ${{ needs.resolve-scan-inputs.outputs.fast_mode }}
+          USE_WARM_STREAM: ${{ needs.resolve-scan-inputs.outputs.otc_only != 'true' && needs.resolve-scan-inputs.outputs.include_otc != 'true' && !contains(needs.resolve-scan-inputs.outputs.symbols, '-OTC') && 'true' || 'false' }}
+          REQUEST_M1_CANDLES: ${{ needs.resolve-scan-inputs.outputs.fast_mode == 'true' && '120' || '1000' }}
+          REQUEST_M5_CANDLES: ${{ needs.resolve-scan-inputs.outputs.fast_mode == 'true' && '31' || '100' }}
+          MIN_M1_CANDLES: ${{ needs.resolve-scan-inputs.outputs.fast_mode == 'true' && '100' || '1000' }}
+          MIN_M5_CANDLES: ${{ needs.resolve-scan-inputs.outputs.fast_mode == 'true' && '25' || '30' }}
+          MAX_CANDLE_AGE_SECONDS: ${{ needs.resolve-scan-inputs.outputs.fast_mode == 'true' && '90' || '120' }}
+          FETCH_TIMEOUT_SECONDS: ${{ needs.resolve-scan-inputs.outputs.fast_mode == 'true' && '12' || '25' }}
+          FETCH_RETRIES: ${{ needs.resolve-scan-inputs.outputs.fast_mode == 'true' && '2' || '3' }}
         # The fetcher exits 0 with any valid pair; zero usable pairs remain fatal.
         run: |
           fetch_started=$(date +%s.%N)
@@ -191,19 +260,19 @@ jobs:
           python scripts/record_sniper_timing.py market_data_fetch "$fetch_started"
           exit "$rc"
       - name: Fetch bounded uncached candles for technical test
-        if: github.event.inputs.technical_test_mode == 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode == 'true'
         env:
           MARKET_GATEWAY_URL: https://iqoption-readonly-gateway.onrender.com
         run: python scripts/fetch_technical_test_data.py
       - name: Fetch optional DXY/VIX context (not a scan prerequisite)
-        if: github.event.inputs.technical_test_mode != 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         continue-on-error: true
         run: |
           macro_started=$(date +%s.%N)
           python scripts/fetch_tradingview_macro.py || true
           python scripts/record_sniper_timing.py macro_snapshot "$macro_started" || true
       - name: Record DXY/VIX context as advisory only
-        if: always() && github.event.inputs.technical_test_mode != 'true'
+        if: always() && needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         run: |
           python - <<'PY'
           import json
@@ -236,13 +305,13 @@ jobs:
           json.dump({'ok':False,'reason':'FAST_MODE_MACRO_ADVISORY_SKIPPED','symbols':{}},open('reports/macro_data.json','w'))
           PY
       - name: Cache FinBERT and TimesFM model artifacts
-        if: github.event.inputs.technical_test_mode != 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         uses: actions/cache@v4
         with:
           path: .cache/huggingface
           key: finbert-timesfm-chronos2-${{ runner.os }}-v4
       - name: Run intelligence modules in parallel (read-only)
-        if: github.event.inputs.technical_test_mode != 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         continue-on-error: true
         env:
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
@@ -307,20 +376,20 @@ jobs:
           echo "--- chronos.log ---"; tail -80 reports/module-logs/chronos.log || true
           echo "--- m5_shadow.log ---"; cat reports/module-logs/m5_shadow.log || true
           if [ "$r1" -ne 0 ] || [ "$r2" -ne 0 ] || [ "$r3" -ne 0 ] || [ "$r4" -ne 0 ] || [ "$r5" -ne 0 ]; then
-            if [ "${{ github.event.inputs.fast_mode }}" = "true" ]; then
+            if [ "${{ needs.resolve-scan-inputs.outputs.fast_mode }}" = "true" ]; then
               echo 'intelligence_modules=advisory_in_fast_mode; failures recorded in module_status.json; scan continues'
               exit 0
             fi
             exit 1
           fi
       - name: Refresh final M1/M5 timing without replacing agent evidence
-        if: success() && github.event.inputs.technical_test_mode != 'true'
+        if: success() && needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         env:
           MARKET_GATEWAY_URL: https://iqoption-readonly-gateway.onrender.com
           FAST_TRIAGE: 'true'
-          FINAL_TIMING_LIVE_BUFFER: ${{ github.event.inputs.otc_only != 'true' && github.event.inputs.include_otc != 'true' && !contains(github.event.inputs.symbols, '-OTC') && 'true' || 'false' }}
-          REQUEST_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '120' || '1000' }}
-          MIN_M1_CANDLES: ${{ github.event.inputs.fast_mode == 'true' && '100' || '1000' }}
+          FINAL_TIMING_LIVE_BUFFER: ${{ needs.resolve-scan-inputs.outputs.otc_only != 'true' && needs.resolve-scan-inputs.outputs.include_otc != 'true' && !contains(needs.resolve-scan-inputs.outputs.symbols, '-OTC') && 'true' || 'false' }}
+          REQUEST_M1_CANDLES: ${{ needs.resolve-scan-inputs.outputs.fast_mode == 'true' && '120' || '1000' }}
+          MIN_M1_CANDLES: ${{ needs.resolve-scan-inputs.outputs.fast_mode == 'true' && '100' || '1000' }}
           MAX_CANDLE_AGE_SECONDS: '90'
         run: |
           timing_started=$(date +%s.%N)
@@ -331,7 +400,7 @@ jobs:
           python scripts/record_sniper_timing.py final_timing_refresh "$timing_started"
           exit "$rc"
       - name: Verify current analysis commit and official thresholds
-        if: github.event.inputs.technical_test_mode != 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         run: |
           python - <<'PYCONFIG'
           import os
@@ -354,10 +423,10 @@ jobs:
           echo "unified_report_entrypoint=scripts/generate_scan_report.py"
 
       - name: Generate deterministic technical test report
-        if: github.event.inputs.technical_test_mode == 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode == 'true'
         run: python scripts/technical_test_mode.py
       - name: Generate unified read-only report
-        if: github.event.inputs.technical_test_mode != 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         run: |
           report_started=$(date +%s.%N)
           set +e
@@ -412,7 +481,7 @@ jobs:
             reports/sniper_layer_b.json
           if-no-files-found: ignore
       - name: Verify fast-mode pair coverage and timing provenance
-        if: github.event.inputs.fast_mode == 'true' && github.event.inputs.technical_test_mode != 'true'
+        if: needs.resolve-scan-inputs.outputs.fast_mode == 'true' && needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         run: |
           python - <<'PYFAST'
           import json, os
@@ -565,10 +634,10 @@ jobs:
           print('scan_summary=published',len(rows))
           PY
       - name: Return scan status to requesting issue
-        if: always() && github.event.inputs.request_issue != ''
+        if: always() && needs.resolve-scan-inputs.outputs.request_issue != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REQUEST_ISSUE: ${{ github.event.inputs.request_issue }}
+          REQUEST_ISSUE: ${{ needs.resolve-scan-inputs.outputs.request_issue }}
           COMMENT_FILE: ${{ runner.temp }}/scan-comment.md
         shell: bash
         run: |
@@ -606,25 +675,25 @@ jobs:
           python audit_architecture.py
           python audit_readonly_validation.py
       - name: Run offline read-only contract tests
-        if: github.event.inputs.technical_test_mode != 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         env:
           # Unit tests must exercise the ordinary path even during a sniper dispatch.
           SNIPER_MODE: 'false'
         run: python -m unittest discover -s tests -t . -v
       - name: Run deterministic technical-test contracts
-        if: github.event.inputs.technical_test_mode == 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode == 'true'
         run: python -m unittest discover -s tests -p 'test_technical_test_mode.py' -v
       - name: Test strict market-data contract
-        if: github.event.inputs.technical_test_mode != 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         run: python -m unittest -v test_market_data_contract.py
       - name: Compile read-only analysis modules
-        if: github.event.inputs.technical_test_mode != 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         run: python -m py_compile shared_ai/consultation.py scripts/generate_scan_report.py scripts/sniper_mode.py scripts/record_sniper_timing.py scripts/warm_final_timing.py engines/binary/sniper_timing.py scripts/evaluate_hypothetical_expiration.py scripts/run_darts_inference.py scripts/run_timesfm_inference.py scripts/run_finbert_inference.py scripts/train_xgboost_inference.py scripts/run_m5_inference.py scripts/run_sniper_layer_b.py
       - name: Compile dependency-free technical test lane
-        if: github.event.inputs.technical_test_mode == 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode == 'true'
         run: python -m py_compile scripts/fetch_technical_test_data.py scripts/technical_test_mode.py
       - name: Validate deterministic technical-test report
-        if: github.event.inputs.technical_test_mode == 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode == 'true'
         run: |
           python - <<'PYTESTREPORT'
           import json, os
@@ -648,16 +717,16 @@ jobs:
           print('technical_test_report=VALID; official_signals=0; execution=blocked')
           PYTESTREPORT
       - name: Run isolated sniper Layer B advisory enrichment
-        if: github.event.inputs.sniper_mode == 'true' && github.event.inputs.technical_test_mode != 'true'
+        if: needs.resolve-scan-inputs.outputs.sniper_mode == 'true' && needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         run: |
           layer_b_started=$(date +%s.%N)
           python scripts/run_sniper_layer_b.py
           python scripts/record_sniper_timing.py layer_b_advisory "$layer_b_started"
       - name: Run TradingAgents shadow committee
-        if: github.event.inputs.technical_test_mode != 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         run: python scripts/run_tradingagents_shadow.py
       - name: Evaluate hypothetical result after expiration
-        if: github.event.inputs.technical_test_mode != 'true'
+        if: needs.resolve-scan-inputs.outputs.technical_test_mode != 'true'
         env:
           # Do not spend the workflow timeout waiting for a future candle;
           # the evaluator remains read-only and records pending_expiration when
