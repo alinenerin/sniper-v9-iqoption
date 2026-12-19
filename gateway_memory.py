@@ -30,6 +30,14 @@ MAX_CLOSED_AGE = {60: 90.0, 300: 360.0}
 # Background refresh cadence: an entry is due when its last successful
 # provider update is older than this.
 REFRESH_AFTER = {60: 40.0, 300: 240.0}
+# Minimum depth for an entry to count as fresh in health reporting
+# (same contract minimums the candles endpoint validates against).
+REQUIRED_ROWS = {60: 120, 300: 30}
+# Per-entry failure backoff: a symbol whose provider fetch keeps returning
+# empty must not monopolise the single-flight collector while every other
+# entry ages out (observed 2026-12-19: memory went stale gateway-wide).
+FAILURE_BACKOFF_BASE = 5.0
+FAILURE_BACKOFF_CAP = 120.0
 
 
 def last_closed_age(rows: Any, interval: int, now: float | None = None) -> float | None:
@@ -58,6 +66,9 @@ class CandleMemory:
         # collector and the memory collector share one store.
         self.cache: dict[tuple[str, int], list[dict]] = cache if cache is not None else {}
         self.updated: dict[tuple[str, int], float] = {}
+        self.failures: dict[tuple[str, int], int] = {}
+        self.next_retry: dict[tuple[str, int], float] = {}
+        self.last_error: dict[tuple[str, int], str] = {}
 
     def put(self, symbol: str, interval: int, rows: Any,
             now: float | None = None) -> int:
@@ -67,7 +78,29 @@ class CandleMemory:
         if merged:
             self.cache[(symbol, interval)] = merged
             self.updated[(symbol, interval)] = time.time() if now is None else float(now)
+            self.failures.pop((symbol, interval), None)
+            self.next_retry.pop((symbol, interval), None)
+            self.last_error.pop((symbol, interval), None)
         return len(merged)
+
+    def record_failure(self, symbol: str, interval: int, reason: str,
+                       now: float | None = None) -> float:
+        """Register a failed/empty provider fetch; return backoff seconds.
+
+        The entry is skipped by the collector until the backoff expires so
+        other symbols keep refreshing; an explicit candles() request for
+        this symbol still fetches immediately (due() only gates the
+        background collector).
+        """
+        observed = time.time() if now is None else float(now)
+        key = (symbol, int(interval))
+        count = self.failures.get(key, 0) + 1
+        self.failures[key] = count
+        self.last_error[key] = str(reason)[:80]
+        backoff = min(FAILURE_BACKOFF_CAP,
+                      FAILURE_BACKOFF_BASE * (2 ** (count - 1)))
+        self.next_retry[key] = observed + backoff
+        return backoff
 
     def get(self, symbol: str, interval: int) -> list[dict]:
         return list(self.cache.get((symbol, int(interval)), []))
@@ -88,6 +121,8 @@ class CandleMemory:
             now: float | None = None) -> bool:
         """True when the background collector should refresh this entry."""
         observed = time.time() if now is None else float(now)
+        if observed < self.next_retry.get((symbol, int(interval)), 0.0):
+            return False
         rows, _age = self.servable(symbol, interval, required, now=observed)
         if not rows:
             return True
@@ -110,7 +145,41 @@ class CandleMemory:
                     'updated_ago_seconds': (
                         None if (symbol, interval) not in self.updated else
                         round(observed - self.updated[(symbol, interval)], 1)),
+                    'consecutive_failures': self.failures.get((symbol, interval), 0),
+                    'last_error': self.last_error.get((symbol, interval)),
+                    'retry_in_seconds': (
+                        None if (symbol, interval) not in self.next_retry else
+                        max(0.0, round(self.next_retry[(symbol, interval)] - observed, 1))),
                 }
         return {'symbols': len(ALL_SYMBOLS), 'entries': entries,
                 'entries_with_data': sum(1 for e in entries.values() if e['rows'] > 0),
                 'read_only': True, 'execution_allowed': False}
+
+    def health(self, now: float | None = None) -> dict:
+        """Honest candle-freshness summary for /health (no invented data)."""
+        observed = time.time() if now is None else float(now)
+        fresh = stale = empty = 0
+        freshest_age = None
+        for symbol in ALL_SYMBOLS:
+            for interval in (60, 300):
+                rows, age = self.servable(symbol, interval,
+                                          REQUIRED_ROWS[interval], now=observed)
+                if rows:
+                    fresh += 1
+                    if age is not None and (freshest_age is None or age < freshest_age):
+                        freshest_age = age
+                elif self.cache.get((symbol, interval)):
+                    stale += 1
+                else:
+                    empty += 1
+        return {
+            'candles_fresh': fresh > 0,
+            'fresh_entries': fresh,
+            'stale_entries': stale,
+            'empty_entries': empty,
+            'total_entries': len(ALL_SYMBOLS) * 2,
+            'freshest_last_closed_age_seconds': (
+                None if freshest_age is None else round(freshest_age, 1)),
+            'entries_in_backoff': sum(
+                1 for retry_at in self.next_retry.values() if retry_at > observed),
+        }

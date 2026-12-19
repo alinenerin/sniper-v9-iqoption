@@ -64,3 +64,50 @@ class GatewayMemoryTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class GatewayMemoryResilienceTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 1_800_000_000.0
+        self.mem = CandleMemory({})
+
+    def test_failure_backoff_skips_entry_then_retries(self):
+        self.assertTrue(self.mem.due('EURUSD-OTC', 60, 120, now=self.now))
+        backoff = self.mem.record_failure('EURUSD-OTC', 60, 'EMPTY_RESPONSE',
+                                          now=self.now)
+        self.assertEqual(backoff, 5.0)
+        # Collector skips it during backoff; other entries stay due.
+        self.assertFalse(self.mem.due('EURUSD-OTC', 60, 120, now=self.now + 1))
+        self.assertTrue(self.mem.due('GBPUSD-OTC', 60, 120, now=self.now + 1))
+        self.assertTrue(self.mem.due('EURUSD-OTC', 60, 120, now=self.now + 6))
+
+    def test_backoff_grows_and_caps(self):
+        backoffs = [self.mem.record_failure('EURUSD', 60, 'EMPTY_RESPONSE',
+                                            now=self.now + i)
+                    for i in range(8)]
+        self.assertEqual(backoffs[:4], [5.0, 10.0, 20.0, 40.0])
+        self.assertEqual(backoffs[-1], 120.0)
+
+    def test_success_clears_failure_state(self):
+        self.mem.record_failure('EURUSD', 60, 'EMPTY_RESPONSE', now=self.now)
+        self.mem.put('EURUSD', 60, rows(60, 200, self.now), now=self.now)
+        status = self.mem.status(now=self.now)['entries']['EURUSD:60']
+        self.assertEqual(status['consecutive_failures'], 0)
+        self.assertIsNone(status['last_error'])
+        self.assertIsNone(status['retry_in_seconds'])
+
+    def test_health_reports_fresh_stale_empty_honestly(self):
+        self.mem.put('EURUSD-OTC', 60, rows(60, 200, self.now), now=self.now)
+        old = self.now - 3600
+        self.mem.put('GBPUSD-OTC', 60, rows(60, 200, old), now=old)
+        health = self.mem.health(now=self.now)
+        self.assertTrue(health['candles_fresh'])
+        self.assertEqual(health['fresh_entries'], 1)
+        self.assertEqual(health['stale_entries'], 1)
+        self.assertEqual(health['empty_entries'], 38)
+        self.assertEqual(health['total_entries'], 40)
+
+    def test_health_no_fresh_candles(self):
+        health = self.mem.health(now=self.now)
+        self.assertFalse(health['candles_fresh'])
+        self.assertIsNone(health['freshest_last_closed_age_seconds'])

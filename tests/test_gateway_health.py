@@ -31,3 +31,25 @@ class GatewayHealthContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GatewayHealthCandleTests(unittest.TestCase):
+    def test_connected_but_no_fresh_candles_is_degraded(self):
+        candles = {"candles_fresh": False, "fresh_entries": 0}
+        payload = liveness_payload({"status": "connected"}, candles)
+        # Existing contract unchanged; degradation is additive.
+        self.assertTrue(payload["ready"])
+        self.assertEqual(payload["liveness"], "ok")
+        self.assertTrue(payload["degraded"])
+        self.assertEqual(payload["candles"], candles)
+
+    def test_connected_with_fresh_candles_not_degraded(self):
+        payload = readiness_payload({"status": "connected"},
+                                    {"candles_fresh": True, "fresh_entries": 12})
+        self.assertTrue(payload["ready"])
+        self.assertFalse(payload["degraded"])
+
+    def test_no_candle_summary_keeps_old_payload(self):
+        payload = liveness_payload({"status": "connected"})
+        self.assertNotIn("candles", payload)
+        self.assertNotIn("degraded", payload)
