@@ -729,6 +729,101 @@ def _finalize_signal_actionability(analysis: dict[str, Any], checked_at: datetim
     return analysis
 
 
+def _fetch_fresh_m1_timing(symbol: str) -> dict[str, Any] | None:
+    """One uncached direct M1 fetch for a single candidate symbol.
+
+    Same lane/contract as scripts/refresh_final_timing.py (cache=false,
+    fresh=true, market_type by suffix). Returns None on any failure so the
+    caller stays fail-closed.
+    """
+    import urllib.parse
+    import urllib.request
+
+    base = os.getenv("MARKET_GATEWAY_URL",
+                     "https://iqoption-readonly-gateway.onrender.com").rstrip("/")
+    query = urllib.parse.urlencode({
+        "symbol": symbol, "interval": 60, "count": 120,
+        "market_type": "OTC" if symbol.upper().endswith("-OTC") else "REAL",
+        "cache": "false", "fresh": "true"})
+    try:
+        with urllib.request.urlopen(base + "/api/market/candles?" + query,
+                                    timeout=15) as response:
+            payload = json.load(response)
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("cache_used") is True or payload.get("fresh") is False \
+            or payload.get("stale") is True:
+        return None
+    observed = time.time()
+    closed = []
+    for row in payload.get("candles") or []:
+        if not isinstance(row, dict):
+            continue
+        ts = _numeric(row.get("timestamp"))
+        if ts is not None and ts + 60 <= observed:
+            closed.append(ts)
+    if not closed:
+        return None
+    final_ts = max(closed)
+    return {"final_completed_timestamp": final_ts,
+            "observed_timestamp": observed,
+            "closed_candle_age_seconds": round(max(0.0, observed - (final_ts + 60)), 3),
+            "provider_source": payload.get("source")}
+
+
+def _refresh_stale_candidates(analyses: list[dict[str, Any]],
+                              fetch=None, now_fn=None) -> list[dict[str, Any]]:
+    """Re-fetch final M1 only for approved candidates blocked as stale.
+
+    Root cause (2026-12-19 OTC): final timing is fetched serially for all
+    10 symbols before analysis, and actionability re-measures candle age
+    after every pair is analysed, so a candidate that was fresh when
+    fetched crosses the 90s ceiling purely from queue+analysis time
+    (e.g. USDCAD-OTC 89.3 approved, FINAL_M1_CANDLE_STALE). Refreshing
+    just the approved stale candidates at the end restores a truthful
+    freshness check without loosening the 90s ceiling: a truly stale or
+    failed refresh leaves the candidate blocked (fail-closed).
+    """
+    fetch = fetch or _fetch_fresh_m1_timing
+    now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+    for analysis in analyses:
+        if str(analysis.get("market") or "").lower() not in {"binary", "otc"}:
+            continue
+        if analysis.get("approved") is not True \
+                or analysis.get("signal_actionable") is True:
+            continue
+        if "FINAL_M1_CANDLE_STALE" not in (analysis.get("actionability_reasons") or []):
+            continue
+        symbol = str(analysis.get("symbol") or "")
+        if not symbol:
+            continue
+        fresh = fetch(symbol)
+        candle_timing = analysis.setdefault("candle_timing", {})
+        if not fresh or _numeric(fresh.get("closed_candle_age_seconds")) is None \
+                or float(fresh["closed_candle_age_seconds"]) > FINAL_M1_MAX_AGE_SECONDS:
+            candle_timing["candidate_refresh"] = {
+                "attempted": True, "refreshed": False,
+                "reason": "REFRESH_STILL_STALE_OR_FAILED"}
+            continue
+        candle_timing.update({
+            "source": DIRECT_FINAL_SOURCE,
+            "provider_source": fresh.get("provider_source"),
+            "cache_used": False,
+            "stream_fresh": False,
+            "stream_update_age_seconds": None,
+            "closed_candle_age_seconds": fresh["closed_candle_age_seconds"],
+            "last_candle_timestamp_utc": _iso(fresh["final_completed_timestamp"]),
+            "observed_at_utc": _iso(fresh["observed_timestamp"]),
+            "read_only": True,
+            "candidate_refresh": {"attempted": True, "refreshed": True,
+                                  "reason": "FINAL_M1_REFRESHED_AT_PUBLICATION"},
+        })
+        _finalize_signal_actionability(analysis, now_fn())
+    return analyses
+
+
 def _apply_direction_veto(analysis: dict[str, Any]) -> dict[str, Any]:
     """Fail closed if an approved result has no explicit engine direction."""
     result = dict(analysis)
@@ -1256,6 +1351,10 @@ def main() -> int:
     actionability_checked_at = datetime.now(timezone.utc)
     for analysis in all_analyses:
         _finalize_signal_actionability(analysis, actionability_checked_at, sniper_mode=sniper_mode)
+    # Approved candidates blocked only by queue-aged final M1 get one fresh
+    # per-symbol fetch and a re-check at publication time (90s ceiling
+    # unchanged; truly stale data stays blocked).
+    _refresh_stale_candidates(binary)
     for analysis in binary:
         add_signal_fields(analysis, actionability_checked_at.isoformat())
     # Fast publication path: delivery validity is decided NOW, before the

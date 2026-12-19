@@ -1,7 +1,8 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from scripts.generate_scan_report import _finalize_signal_actionability, _iso
+from scripts.generate_scan_report import (
+    _finalize_signal_actionability, _iso, _refresh_stale_candidates)
 
 
 class SignalActionabilityTest(unittest.TestCase):
@@ -120,6 +121,54 @@ class SignalActionabilityTest(unittest.TestCase):
         _finalize_signal_actionability(analysis, checked_at)
         self.assertFalse(analysis["signal_actionable"])
         self.assertIn("FINAL_M1_TIMING_UNVERIFIED", analysis["actionability_reasons"])
+
+    def test_queue_aged_candidate_refreshes_fresh_at_publication(self):
+        # 2026-12-19 OTC shape: approved candidate whose final M1 was fresh
+        # when fetched serially for all symbols, but aged past 90s during
+        # queue+analysis. One fresh per-symbol fetch at publication must
+        # restore actionability without loosening the 90s ceiling.
+        checked_at = datetime(2026, 10, 13, 11, 0, tzinfo=timezone.utc)
+        analysis = self.make_analysis(checked_at, m1_age=150)
+        analysis["market"] = "otc"
+        analysis["symbol"] = "USDCAD-OTC"
+        _finalize_signal_actionability(analysis, checked_at)
+        self.assertIn("FINAL_M1_CANDLE_STALE", analysis["actionability_reasons"])
+
+        def fresh_fetch(symbol):
+            self.assertEqual(symbol, "USDCAD-OTC")
+            return {"final_completed_timestamp": checked_at.timestamp() - 90,
+                    "observed_timestamp": checked_at.timestamp(),
+                    "closed_candle_age_seconds": 30.0,
+                    "provider_source": "IQ_OPTION_HISTORICAL"}
+
+        _refresh_stale_candidates([analysis], fetch=fresh_fetch,
+                                  now_fn=lambda: checked_at)
+        self.assertTrue(analysis["signal_actionable"], analysis["actionability_reasons"])
+        self.assertTrue(analysis["candle_timing"]["candidate_refresh"]["refreshed"])
+
+    def test_truly_stale_refresh_stays_blocked(self):
+        checked_at = datetime(2026, 10, 13, 11, 0, tzinfo=timezone.utc)
+        analysis = self.make_analysis(checked_at, m1_age=150)
+        _finalize_signal_actionability(analysis, checked_at)
+        _refresh_stale_candidates(
+            [analysis],
+            fetch=lambda symbol: {"final_completed_timestamp": checked_at.timestamp() - 300,
+                                  "observed_timestamp": checked_at.timestamp(),
+                                  "closed_candle_age_seconds": 240.0,
+                                  "provider_source": None},
+            now_fn=lambda: checked_at)
+        self.assertFalse(analysis["signal_actionable"])
+        self.assertIn("FINAL_M1_CANDLE_STALE", analysis["actionability_reasons"])
+        self.assertFalse(analysis["candle_timing"]["candidate_refresh"]["refreshed"])
+
+    def test_failed_refresh_stays_blocked(self):
+        checked_at = datetime(2026, 10, 13, 11, 0, tzinfo=timezone.utc)
+        analysis = self.make_analysis(checked_at, m1_age=150)
+        _finalize_signal_actionability(analysis, checked_at)
+        _refresh_stale_candidates([analysis], fetch=lambda symbol: None,
+                                  now_fn=lambda: checked_at)
+        self.assertFalse(analysis["signal_actionable"])
+        self.assertIn("FINAL_M1_CANDLE_STALE", analysis["actionability_reasons"])
 
 
 if __name__ == "__main__":
