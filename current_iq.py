@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from market_data_contract import aggregate_m1_to_m3, validate_candles, closed_candles, MINIMUMS, TIMEFRAME_NAMES
 from live_stream_cache import (LIVE_STREAM_SOURCE, assess_pair, merge_rows,
                                pair_payload, require_active_subscriptions)
+from gateway_memory import (ALL_SYMBOLS as _MEMORY_SYMBOLS, SEED_COUNTS,
+                            CandleMemory)
 
 _LOG = logging.getLogger("iqoption_connection")
 
@@ -28,6 +30,8 @@ _session_id = None
 _reconnect_attempts = 0
 _watchdog_started = False
 _candle_cache = {}
+_memory = CandleMemory(_candle_cache)
+_memory_collector_started = False
 _collector_started = False
 _stream_diag = {'started_at': None, 'discovery': {}, 'subscribed': {}, 'updated': {}, 'errors': {}, 'collector_error': None, 'polls': 0}
 _REAL_FX_SYMBOLS = ['EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'NZDUSD', 'EURGBP', 'EURJPY', 'GBPJPY']
@@ -222,6 +226,7 @@ class IQOptionReadonly:
                 _session_id = uuid.uuid4().hex
                 _state.update(status='connected', reason=None, connected_at=time.time())
                 self._start_otc_collector()
+                self._start_memory_collector()
         except Exception as exc:
             _state.update(status='error', reason=f'{type(exc).__name__}: {exc}'[:180])
             _start_once=False
@@ -240,8 +245,9 @@ class IQOptionReadonly:
                 _start_once = False
                 # The old collector holds the closed SDK object. Allow a new
                 # collector to be started after the reconnect completes.
-                global _collector_started
+                global _collector_started, _memory_collector_started
                 _collector_started = False
+                _memory_collector_started = False
                 _state.update(status='reconnecting', reason=reason)
             threading.Thread(target=self._connect_worker, daemon=True, name='iqoption-reconnect').start()
 
@@ -263,6 +269,62 @@ class IQOptionReadonly:
             _collector_started = True
         threading.Thread(target=self._otc_collector, daemon=True, name='otc-candle-collector').start()
 
+    def _start_memory_collector(self):
+        """Continuous background collector: keep M1/M5 for the 10 real +
+        10 OTC symbols in memory so the candles endpoint answers instantly
+        instead of fetching from the provider on every request.
+        Disable with GATEWAY_MEMORY_COLLECTOR=off."""
+        if os.getenv('GATEWAY_MEMORY_COLLECTOR', 'on').lower() in ('0', 'off', 'false', 'no'):
+            return
+        global _memory_collector_started
+        with _lock:
+            if _memory_collector_started:
+                return
+            _memory_collector_started = True
+        threading.Thread(target=self._memory_collector, daemon=True,
+                         name='gateway-memory-collector').start()
+
+    def _memory_collector(self):
+        # One provider fetch per pass, paced, current-market universe first
+        # (Aline's rule: OTC from 16:00 America/Sao_Paulo weekdays, all
+        # weekend). The SDK session stays serialized via _provider_lock
+        # inside candles(); HTTP fresh requests may wait behind one
+        # in-flight collector fetch, never behind a queue of them.
+        from datetime import datetime as _dt
+        try:
+            from zoneinfo import ZoneInfo
+            tz = ZoneInfo('America/Sao_Paulo')
+        except Exception:
+            tz = timezone.utc
+        while True:
+            try:
+                if not self.connected or not self.api:
+                    time.sleep(5)
+                    continue
+                local = _dt.now(tz)
+                otc_hours = local.weekday() >= 5 or local.hour >= 16
+                symbols = sorted(_MEMORY_SYMBOLS,
+                                 key=lambda s: s.endswith('-OTC') != otc_hours)
+                fetched = False
+                for symbol in symbols:
+                    for interval in (60, 300):
+                        required = MINIMUMS.get(interval, 0)
+                        with _lock:
+                            due = _memory.due(symbol, interval, required)
+                        if not due:
+                            continue
+                        market = 'OTC' if symbol.endswith('-OTC') else 'REAL'
+                        self.candles(symbol, interval, SEED_COUNTS[interval],
+                                     market, allow_cache=False)
+                        fetched = True
+                        break
+                    if fetched:
+                        break
+                time.sleep(2 if fetched else 10)
+            except Exception as exc:
+                _LOG.warning('memory collector error: %s', type(exc).__name__)
+                time.sleep(10)
+
     def collector_status(self):
         now = time.time()
         with _lock:
@@ -274,6 +336,7 @@ class IQOptionReadonly:
             out['fresh_60s'] = sum(1 for (s, i), rows in _candle_cache.items() if i == 60 and rows and now - float(rows[-1].get('timestamp', 0)) <= 900)
             out['fresh_300s'] = sum(1 for (s, i), rows in _candle_cache.items() if i == 300 and rows and now - float(rows[-1].get('timestamp', 0)) <= 900)
             out['warm_cache'] = dict(_warm_state)
+            out['memory'] = _memory.status(now=now)
             return out
 
     def _normalize_warm_symbols(self, symbols=None):
@@ -694,8 +757,35 @@ class IQOptionReadonly:
             base.update(status="ERROR", provider_status="INVALID_TIMEFRAME", validation_status="ERROR", freshness_status="ERROR",
                         error_type="INVALID_TIMEFRAME", error_message=f"unsupported_interval={interval}", candles_received=0)
             base["response_timestamp"] = datetime.now(timezone.utc).isoformat(); _trace(base.copy()); return base
+        target_count = max(required, min(int(count), 3000))
+        if allow_cache and required is not None:
+            with _lock:
+                mem_rows, mem_age = _memory.servable(normalized, interval, required)
+                mem_updated = _memory.updated.get((normalized, interval))
+            if mem_rows:
+                validation = validate_candles(mem_rows, interval, required,
+                                              symbol=requested_symbol,
+                                              market_type=market_type)
+                if validation.status == "PASS":
+                    base.update(status="OK", source="IQ_OPTION_MEMORY_CACHE",
+                                cache_hit=True, cache_size=len(mem_rows),
+                                cache_fresh=True,
+                                memory_last_closed_age_seconds=(
+                                    None if mem_age is None else round(mem_age, 1)),
+                                memory_updated_ago_seconds=(
+                                    None if mem_updated is None else
+                                    round(time.time() - mem_updated, 1)),
+                                candles_received=validation.valid,
+                                validation=validation.to_dict(),
+                                validation_status=validation.status,
+                                freshness_status=validation.freshness_status,
+                                provider_status="MEMORY_CACHE",
+                                historical_received=0,
+                                response_timestamp=datetime.now(timezone.utc).isoformat(),
+                                candles=sorted(mem_rows, key=lambda x: x["timestamp"])[-target_count:])
+                    _trace(base.copy()); return base
         try:
-            target = max(required, min(int(count), 3000)); best = []
+            target = target_count; best = []
             cursor = time.time()
             for attempt in range(1, 4):
                 with _provider_lock:
@@ -715,7 +805,11 @@ class IQOptionReadonly:
                             before = OP_code.ACTIVES.get(provider_symbol)
                             base["active_id_before"] = before
                             base["mapping_source"] = "IQ_Option.get_ALL_Binary_ACTIVES_OPCODE"
-                            refresh_result = _bounded_call(api.get_ALL_Binary_ACTIVES_OPCODE, timeout=35)
+                            # Refreshing the active-id registry on every
+                            # request was a major latency source; only
+                            # refresh when this symbol is not resolved yet.
+                            refresh_result = (None if before is not None else
+                                              _bounded_call(api.get_ALL_Binary_ACTIVES_OPCODE, timeout=35))
                             after = OP_code.ACTIVES.get(provider_symbol)
                             base["active_id_after"] = after
                             base["mapping_updated"] = before != after and after is not None
@@ -772,6 +866,9 @@ class IQOptionReadonly:
                 merged = sorted({float(x["timestamp"]): x for x in cached + best if x.get("timestamp") is not None}.values(), key=lambda x: x["timestamp"])
                 if len(merged) > len(best): base["cache_hit"] = True
                 best = merged
+            if best:
+                with _lock:
+                    _memory.put(normalized, interval, best)
             validation = validate_candles(best, interval, required, symbol=requested_symbol, market_type=market_type)
             base.update({"candles_received": validation.valid, "validation": validation.to_dict(), "validation_status": validation.status,
                          "freshness_status": validation.freshness_status, "provider_status": "OK" if best else "EMPTY_RESPONSE",
