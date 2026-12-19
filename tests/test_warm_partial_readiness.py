@@ -174,6 +174,14 @@ class FetchPartialIntegrationTests(unittest.TestCase):
         self.assertTrue(all(v.get("payout") is None
                             for v in market["payouts"].values()))
 
+    def test_otc_payout_is_advisory_not_mandatory_by_default(self):
+        # Regression 2026-12-19: PAYOUT_FETCH_FAILED zeroed three OTC scans
+        # because -OTC symbols were automatically payout-required.
+        source = (ROOT / "scripts/fetch_market_gateway.py").read_text()
+        self.assertIn("payout_required = [s for s in symbols if payout_required_env]",
+                      source)
+        self.assertNotIn("endswith('-OTC') or os.getenv('REQUIRE_PAYOUT'", source)
+
 
 if __name__ == "__main__":
     unittest.main()

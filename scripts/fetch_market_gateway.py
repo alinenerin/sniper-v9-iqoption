@@ -580,12 +580,13 @@ freshness_validation = validate_snapshot_freshness(
 # Payout is current binary metadata and must travel with the same scan snapshot.
 payouts = {symbol: {'ok': True, 'symbol': symbol, 'payout': values.get('binary') or values.get('turbo'), 'source': 'IQ_OPTION_DIRECT_SNAPSHOT', 'read_only': True}
            for symbol, values in batch_payouts.items() if values.get('binary') is not None or values.get('turbo') is not None}
-# Payout is advisory metadata for real FX: one short attempt, never retries
-# that stall the collection. Failure means payout unknown, not a blocked scan
-# (unless REQUIRE_PAYOUT/OTC below explicitly requires it).
+# Payout is advisory metadata in every market (real and OTC): one short
+# attempt, never retries that stall the collection. Failure means payout
+# unknown/unavailable in the report, never a blocked pair or a dead scan.
+# Only an explicit REQUIRE_PAYOUT=true opt-in makes it mandatory.
 payout_required_env = os.getenv('REQUIRE_PAYOUT', 'false').lower() == 'true'
 missing = [s for s in symbols
-           if (s in fresh or str(s).upper().endswith('-OTC') or payout_required_env)
+           if (s in fresh or payout_required_env)
            and (not (payouts.get(s) or {}).get('ok') or (payouts.get(s) or {}).get('payout') is None)]
 for symbol in missing:
     try:
@@ -595,7 +596,7 @@ for symbol in missing:
     except Exception as exc:
         payouts[symbol] = {'ok': False, 'reason': f'{failure_reason(exc)}:{type(exc).__name__}',
                            'payout': None, 'read_only': True}
-payout_required = [s for s in symbols if str(s).upper().endswith('-OTC') or os.getenv('REQUIRE_PAYOUT', 'false').lower() == 'true']
+payout_required = [s for s in symbols if payout_required_env]
 missing_payout = [s for s in payout_required if not (payouts.get(s) or {}).get('ok') or (payouts.get(s) or {}).get('payout') is None]
 for symbol in missing_payout:
     pair_status[symbol] = {'status': 'blocked', 'blocked': True,
