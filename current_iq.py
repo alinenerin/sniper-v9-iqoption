@@ -32,6 +32,16 @@ _watchdog_started = False
 _candle_cache = {}
 _memory = CandleMemory(_candle_cache)
 _memory_collector_started = False
+_memory_collector_generation = 0
+_memory_collector_heartbeat = None
+# Consecutive provider fetches that returned no candles at all while the
+# session claimed to be connected. A long streak means the SDK session is
+# silently dead (2026-12-19 EMPTY_RESPONSE episode): reconnect instead of
+# answering empty forever.
+_empty_response_streak = 0
+_last_empty_reconnect_at = 0.0
+EMPTY_RESPONSE_RECONNECT_THRESHOLD = 8
+EMPTY_RESPONSE_RECONNECT_COOLDOWN = 120.0
 _collector_started = False
 _stream_diag = {'started_at': None, 'discovery': {}, 'subscribed': {}, 'updated': {}, 'errors': {}, 'collector_error': None, 'polls': 0}
 _REAL_FX_SYMBOLS = ['EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'NZDUSD', 'EURGBP', 'EURJPY', 'GBPJPY']
@@ -246,8 +256,12 @@ class IQOptionReadonly:
                 # The old collector holds the closed SDK object. Allow a new
                 # collector to be started after the reconnect completes.
                 global _collector_started, _memory_collector_started
+                global _memory_collector_generation
                 _collector_started = False
                 _memory_collector_started = False
+                # Retire any previous memory-collector thread so a reconnect
+                # never leaves two collectors racing the same SDK session.
+                _memory_collector_generation += 1
                 _state.update(status='reconnecting', reason=reason)
             threading.Thread(target=self._connect_worker, daemon=True, name='iqoption-reconnect').start()
 
@@ -276,15 +290,17 @@ class IQOptionReadonly:
         Disable with GATEWAY_MEMORY_COLLECTOR=off."""
         if os.getenv('GATEWAY_MEMORY_COLLECTOR', 'on').lower() in ('0', 'off', 'false', 'no'):
             return
-        global _memory_collector_started
+        global _memory_collector_started, _memory_collector_generation
         with _lock:
             if _memory_collector_started:
                 return
             _memory_collector_started = True
-        threading.Thread(target=self._memory_collector, daemon=True,
-                         name='gateway-memory-collector').start()
+            _memory_collector_generation += 1
+            generation = _memory_collector_generation
+        threading.Thread(target=self._memory_collector, args=(generation,),
+                         daemon=True, name='gateway-memory-collector').start()
 
-    def _memory_collector(self):
+    def _memory_collector(self, generation):
         # One provider fetch per pass, paced, current-market universe first
         # (Aline's rule: OTC from 16:00 America/Sao_Paulo weekdays, all
         # weekend). The SDK session stays serialized via _provider_lock
@@ -296,8 +312,13 @@ class IQOptionReadonly:
             tz = ZoneInfo('America/Sao_Paulo')
         except Exception:
             tz = timezone.utc
+        global _memory_collector_heartbeat
         while True:
             try:
+                with _lock:
+                    if generation != _memory_collector_generation:
+                        return
+                    _memory_collector_heartbeat = time.time()
                 if not self.connected or not self.api:
                     time.sleep(5)
                     continue
@@ -314,8 +335,21 @@ class IQOptionReadonly:
                         if not due:
                             continue
                         market = 'OTC' if symbol.endswith('-OTC') else 'REAL'
-                        self.candles(symbol, interval, SEED_COUNTS[interval],
-                                     market, allow_cache=False)
+                        try:
+                            result = self.candles(
+                                symbol, interval, SEED_COUNTS[interval],
+                                market, allow_cache=False)
+                        except Exception as exc:  # one entry never kills the collector
+                            result = {'status': 'ERROR',
+                                      'provider_status': type(exc).__name__}
+                        if result.get('status') != 'OK':
+                            # Back this entry off so other symbols keep
+                            # refreshing instead of ageing out behind it.
+                            with _lock:
+                                _memory.record_failure(
+                                    symbol, interval,
+                                    result.get('provider_status')
+                                    or result.get('status') or 'EMPTY_RESPONSE')
                         fetched = True
                         break
                     if fetched:
@@ -324,6 +358,42 @@ class IQOptionReadonly:
             except Exception as exc:
                 _LOG.warning('memory collector error: %s', type(exc).__name__)
                 time.sleep(10)
+
+    def candle_health(self):
+        """Honest candle freshness + collector liveness for /health."""
+        now = time.time()
+        with _lock:
+            health = _memory.health(now=now)
+            heartbeat = _memory_collector_heartbeat
+            health['collector_alive'] = bool(
+                _memory_collector_started and heartbeat is not None
+                and now - heartbeat <= 60)
+            health['collector_heartbeat_ago_seconds'] = (
+                None if heartbeat is None else round(now - heartbeat, 1))
+            health['empty_response_streak'] = _empty_response_streak
+            return health
+
+    def _note_provider_outcome(self, got_candles):
+        """Track empty provider responses; reconnect a silently dead session."""
+        global _empty_response_streak, _last_empty_reconnect_at
+        with _lock:
+            if got_candles:
+                _empty_response_streak = 0
+                return
+            _empty_response_streak += 1
+            streak = _empty_response_streak
+            now = time.time()
+            due = (streak >= EMPTY_RESPONSE_RECONNECT_THRESHOLD
+                   and now - _last_empty_reconnect_at
+                   >= EMPTY_RESPONSE_RECONNECT_COOLDOWN
+                   and _state.get('status') == 'connected')
+            if due:
+                _last_empty_reconnect_at = now
+                _empty_response_streak = 0
+        if due:
+            _LOG.warning('empty provider responses x%s; reconnecting session',
+                         streak)
+            self._schedule_reconnect('IQ_OPTION_EMPTY_RESPONSES')
 
     def collector_status(self):
         now = time.time()
@@ -869,6 +939,7 @@ class IQOptionReadonly:
             if best:
                 with _lock:
                     _memory.put(normalized, interval, best)
+            self._note_provider_outcome(bool(best))
             validation = validate_candles(best, interval, required, symbol=requested_symbol, market_type=market_type)
             base.update({"candles_received": validation.valid, "validation": validation.to_dict(), "validation_status": validation.status,
                          "freshness_status": validation.freshness_status, "provider_status": "OK" if best else "EMPTY_RESPONSE",

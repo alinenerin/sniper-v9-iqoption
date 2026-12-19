@@ -45,12 +45,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(result, 200 if result.get('ok') else 503); return
         if parsed.path == '/health':
             s = connection_status()
-            payload = liveness_payload(s)
+            payload = liveness_payload(s, SESSION.candle_health())
             payload.update({'service':'iq-readonly-direct-gateway','mode':'analysis-only','executor_enabled':False,'source':'IQ_OPTION_DIRECT','gateway_version':'market-data-trace-v1'})
             self._send(payload, 200)
             return
         if parsed.path == '/ready':
-            payload = readiness_payload(connection_status())
+            payload = readiness_payload(connection_status(), SESSION.candle_health())
             self._send(payload, 200 if payload['ready'] else 503)
             return
         if self.path.startswith('/api/market/collector'):
