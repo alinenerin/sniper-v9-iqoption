@@ -16,8 +16,10 @@ def connection_is_ready(connection):
 def _with_candles(payload, connection, candles):
     if candles is not None:
         payload["candles"] = candles
-        payload["degraded"] = bool(
-            connection_is_ready(connection) and not candles.get("candles_fresh"))
+        # Degraded means "not delivering fresh candles", whatever the
+        # connection claims (2026-12-20: status=error/timeout with zero
+        # fresh entries reported degraded=false, hiding the outage).
+        payload["degraded"] = not candles.get("candles_fresh")
     return payload
 
 

@@ -42,6 +42,24 @@ _empty_response_streak = 0
 _last_empty_reconnect_at = 0.0
 EMPTY_RESPONSE_RECONNECT_THRESHOLD = 8
 EMPTY_RESPONSE_RECONNECT_COOLDOWN = 120.0
+# Reconnect supervision (2026-12-20): a hung api.connect() used to occupy
+# the single SDK worker forever, so every watchdog reconnect instantly
+# returned IQ_OPTION_CONNECT_TIMEOUT and only a process restart recovered.
+# Connect now runs on its own thread per attempt with a generation token:
+# a timed-out attempt is abandoned (its late result is ignored) and the
+# next attempt, after bounded backoff, uses a fresh client.
+_connect_generation = 0
+_connect_in_flight = False
+_reconnect_failures = 0
+_next_reconnect_at = 0.0
+RECONNECT_BACKOFF_BASE = 20.0
+RECONNECT_BACKOFF_CAP = 300.0
+CONNECT_TIMEOUT_SECONDS = 30.0
+
+
+def _reconnect_backoff_delay(failures):
+    return min(RECONNECT_BACKOFF_CAP,
+               RECONNECT_BACKOFF_BASE * (2 ** max(0, int(failures) - 1)))
 _collector_started = False
 _stream_diag = {'started_at': None, 'discovery': {}, 'subscribed': {}, 'updated': {}, 'errors': {}, 'collector_error': None, 'polls': 0}
 _REAL_FX_SYMBOLS = ['EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'NZDUSD', 'EURGBP', 'EURJPY', 'GBPJPY']
@@ -103,6 +121,29 @@ def _bounded_call(fn, *args, timeout=8):
         # must be able to use their fallback parser instead of aborting.
         return None
 
+def _reset_sdk_executor():
+    """Abandon a possibly hung SDK worker after a reconnect.
+
+    A timed-out SDK call cannot be killed; if it never returns it would
+    block every later call on the single-flight executor, including calls
+    on the brand-new client. Swapping in a fresh executor lets the new
+    session work; the old worker stays bound to the retired client object
+    and its result is discarded. Reconnect backoff bounds how often this
+    can happen.
+    """
+    global _sdk_executor, _sdk_active_future, _sdk_active_method
+    with _sdk_call_guard:
+        old = _sdk_executor
+        _sdk_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix='iqoption-sdk')
+        _sdk_active_future = None
+        _sdk_active_method = None
+    try:
+        old.shutdown(wait=False)
+    except Exception:
+        pass
+
+
 def _queue_candle_stream_subscription(client, symbol, interval, maxdict=120):
     """Queue a candle subscription without waiting synchronously for a candle event.
 
@@ -153,7 +194,12 @@ class IQOptionReadonly:
                 self.api, self.connected = _client.api, bool(_client.api)
             if not _start_once:
                 _start_once = True
-                threading.Thread(target=self._connect_worker, daemon=True, name='iqoption-session').start()
+                global _connect_generation, _connect_in_flight
+                _connect_generation += 1
+                _connect_in_flight = True
+                threading.Thread(target=self._connect_worker,
+                                 args=(_connect_generation,), daemon=True,
+                                 name='iqoption-session').start()
             global _watchdog_started
             if not _watchdog_started:
                 _watchdog_started = True
@@ -182,18 +228,29 @@ class IQOptionReadonly:
                 # boolean result. Treat only an explicit False as a drop;
                 # reconnecting on None repeatedly logs the account out.
                 if alive is False:
-                    self._schedule_reconnect('IQ_OPTION_WEBSOCKET_DROPPED')
+                    self._schedule_reconnect('IQ_OPTION_WEBSOCKET_DROPPED', force=True)
 
-    def _connect_worker(self):
-        global _client, _state, _patched
+    def _connect_worker(self, generation=None):
+        """One connect attempt. Runs api.connect on its own thread so a
+        hung login can be abandoned after the timeout instead of occupying
+        the single SDK worker and blocking every later reconnect."""
+        global _client, _state, _patched, _session_id
+        global _connect_in_flight, _reconnect_failures, _next_reconnect_at
+        global _empty_response_streak
         with _lock:
-            if self.api and self.connected: return
+            if generation is None:
+                generation = _connect_generation
+            if self.api and self.connected:
+                _connect_in_flight = False
+                return
             if not self.email or not self.password:
-                _state.update(status='error', reason='IQ_OPTION_CREDENTIALS_NOT_CONFIGURED'); _start_once=False; return
+                _state.update(status='error', reason='IQ_OPTION_CREDENTIALS_NOT_CONFIGURED')
+                _connect_in_flight = False
+                return
             _state.update(status='connecting', reason=None)
         try:
             from iqoptionapi.stable_api import IQ_Option
-            import websocket
+            import websocket  # noqa: F401  (SDK dependency, as before)
             # Direct IQ Option connection from the active read-only gateway is the supported production route.
             # Webshare is opt-in for controlled diagnostics and can never be selected silently.
             direct = os.getenv('ENABLE_WEBSHARE', 'false').lower() not in ('1', 'true', 'yes')
@@ -202,68 +259,116 @@ class IQOptionReadonly:
             user = os.getenv('WEBSHARE_USERNAME') or os.getenv('WEBSHARE_SOCKS_USERNAME', '')
             pwd = os.getenv('WEBSHARE_PASSWORD') or os.getenv('WEBSHARE_SOCKS_PASSWORD', '')
             if not direct and (not host or not port or not user or not pwd):
-                _state.update(status='error', reason='WEBSHARE_PROXY_NOT_CONFIGURED'); _start_once=False; return
+                self._connect_failed(generation, 'WEBSHARE_PROXY_NOT_CONFIGURED')
+                return
             proxy_url = f'http://{user}:{pwd}@{host}:{port}' if not direct else None
-            # Webshare direct endpoints are HTTP CONNECT proxies; use the
-            # same route for REST authentication and the IQ websocket. In
-            # controlled read-only tests, IQ_OPTION_DIRECT bypasses Webshare.
             if not direct:
                 for key in ('ALL_PROXY','all_proxy','HTTP_PROXY','HTTPS_PROXY','http_proxy','https_proxy'):
                     os.environ[key] = proxy_url
             # The SDK image is patched at build time; do not monkey-patch
             # WebSocketApp here (that caused recursive callback failures).
             api = IQ_Option(self.email, self.password)
-            # Force the REST login through the same verified Webshare endpoint.
             if not direct and hasattr(api, 'session'):
                 api.session.proxies.update({'http': proxy_url, 'https': proxy_url})
-            # IQ SDK login can hang behind a degraded route; never let it
-            # leave the gateway process permanently stuck in "connecting".
+            outcome = {}
+
+            def _run_connect():
+                try:
+                    outcome['result'] = api.connect()
+                except Exception as exc:  # surfaced as login failure below
+                    outcome['error'] = exc
+
             connect_started = time.monotonic()
-            _LOG.warning("IQ_SDK_CONNECT_START route=%s", "webshare" if not direct else "direct")
-            result = _bounded_call(api.connect, timeout=30)
+            _LOG.warning("IQ_SDK_CONNECT_START route=%s generation=%s",
+                         "webshare" if not direct else "direct", generation)
+            worker = threading.Thread(target=_run_connect, daemon=True,
+                                      name='iqoption-connect')
+            worker.start()
+            worker.join(timeout=CONNECT_TIMEOUT_SECONDS)
             connect_elapsed = round(time.monotonic() - connect_started, 3)
-            _LOG.warning("IQ_SDK_CONNECT_END elapsed_s=%s result_type=%s", connect_elapsed, type(result).__name__)
-            if not isinstance(result, tuple):
-                _state.update(status='error', reason='IQ_OPTION_CONNECT_TIMEOUT'); _start_once=False; return
+            result = outcome.get('result')
+            _LOG.warning("IQ_SDK_CONNECT_END elapsed_s=%s result_type=%s generation=%s",
+                         connect_elapsed, type(result).__name__, generation)
+            if worker.is_alive() or not isinstance(result, tuple):
+                # Abandon this attempt: if the hung login ever returns, its
+                # generation is stale and the result is ignored. Backoff
+                # (set in _connect_failed) paces the next fresh attempt.
+                self._connect_failed(generation, 'IQ_OPTION_CONNECT_TIMEOUT')
+                return
             ok, reason = result
             if not ok:
-                _state.update(status='error', reason=str(reason or 'IQ_OPTION_LOGIN_FAILED')[:180]); _start_once=False; return
-            try: _bounded_call(api.change_balance, self.balance_mode, timeout=10)
-            except Exception: pass
-            global _session_id
+                self._connect_failed(
+                    generation, str(reason or 'IQ_OPTION_LOGIN_FAILED')[:180])
+                return
             with _lock:
+                if generation != _connect_generation:
+                    return  # superseded attempt; ignore its session
+                # Fresh data executor: a hung call on the retired client
+                # must not block candles on this new session.
+                _reset_sdk_executor()
                 self.api, self.connected, _client = api, True, self
                 _session_id = uuid.uuid4().hex
-                _state.update(status='connected', reason=None, connected_at=time.time())
+                _connect_in_flight = False
+                _reconnect_failures = 0
+                _next_reconnect_at = 0.0
+                _empty_response_streak = 0
+                _state.update(status='connected', reason=None,
+                              connected_at=time.time())
                 self._start_otc_collector()
                 self._start_memory_collector()
+            try:
+                _bounded_call(api.change_balance, self.balance_mode, timeout=10)
+            except Exception:
+                pass
         except Exception as exc:
-            _state.update(status='error', reason=f'{type(exc).__name__}: {exc}'[:180])
-            _start_once=False
+            self._connect_failed(generation, f'{type(exc).__name__}: {exc}'[:180])
 
-    def _schedule_reconnect(self, reason):
-        global _client, _start_once, _reconnect_attempts
+    def _connect_failed(self, generation, reason):
+        """Record a failed attempt and arm bounded backoff for the next."""
+        global _connect_in_flight, _reconnect_failures, _next_reconnect_at
         with _lock:
-            _reconnect_attempts += 1
+            if generation != _connect_generation:
+                return
+            _connect_in_flight = False
+            _reconnect_failures += 1
+            delay = _reconnect_backoff_delay(_reconnect_failures)
+            _next_reconnect_at = time.time() + delay
+            _state.update(status='error', reason=reason)
+        _LOG.warning('connect failed (%s); next reconnect in %.0fs',
+                     reason, delay)
+
+    def _schedule_reconnect(self, reason, force=False):
+        """Start one reconnect attempt unless one is in flight or the
+        backoff window has not elapsed. Returns True when scheduled."""
+        global _client, _reconnect_attempts, _connect_generation
+        global _connect_in_flight, _collector_started
+        global _memory_collector_started, _memory_collector_generation
+        global _memory_collector_heartbeat
         with _reconnect_lock:
             with _lock:
-                if _state.get('status') in ('connecting', 'reconnecting') and _start_once:
-                    return
+                if _connect_in_flight:
+                    return False
+                if not force and time.time() < _next_reconnect_at:
+                    return False
+                _reconnect_attempts += 1
+                _connect_generation += 1
+                generation = _connect_generation
+                _connect_in_flight = True
                 self.connected = False
                 self.api = None
                 _client = None
-                _start_once = False
                 # The old collector holds the closed SDK object. Allow a new
-                # collector to be started after the reconnect completes.
-                global _collector_started, _memory_collector_started
-                global _memory_collector_generation
+                # collector to be started after the reconnect completes, and
+                # retire any previous collector thread so a reconnect never
+                # leaves two collectors racing the same SDK session.
                 _collector_started = False
                 _memory_collector_started = False
-                # Retire any previous memory-collector thread so a reconnect
-                # never leaves two collectors racing the same SDK session.
                 _memory_collector_generation += 1
+                _memory_collector_heartbeat = None
                 _state.update(status='reconnecting', reason=reason)
-            threading.Thread(target=self._connect_worker, daemon=True, name='iqoption-reconnect').start()
+            threading.Thread(target=self._connect_worker, args=(generation,),
+                             daemon=True, name='iqoption-reconnect').start()
+            return True
 
     @staticmethod
     def _norm_symbol(symbol):
@@ -393,7 +498,7 @@ class IQOptionReadonly:
         if due:
             _LOG.warning('empty provider responses x%s; reconnecting session',
                          streak)
-            self._schedule_reconnect('IQ_OPTION_EMPTY_RESPONSES')
+            self._schedule_reconnect('IQ_OPTION_EMPTY_RESPONSES', force=True)
 
     def collector_status(self):
         now = time.time()
@@ -760,7 +865,7 @@ class IQOptionReadonly:
                 with _lock:
                     _stream_diag['collector_error'] = f'{type(exc).__name__}:{reason}'
                 if 'websocket' in reason.lower() or 'closed' in reason.lower():
-                    self._schedule_reconnect('IQ_OPTION_OTC_STREAM_DROPPED')
+                    self._schedule_reconnect('IQ_OPTION_OTC_STREAM_DROPPED', force=True)
                 time.sleep(10)
 
     def _wait_for_connection(self, timeout=35):
@@ -771,6 +876,7 @@ class IQOptionReadonly:
                     return True
                 state = _state.get('status')
             if state not in ('connecting', 'reconnecting'):
+                # Backoff-paced: candle requests must not hammer the login.
                 self._schedule_reconnect('IQ_OPTION_PROVIDER_SESSION_LOST')
             time.sleep(1)
         return False
@@ -902,7 +1008,7 @@ class IQOptionReadonly:
                         raw = _bounded_call(api.get_candles, provider_symbol, interval, target, cursor, timeout=25) if api else None
                         provider_state = _state.get('status')
                         if raw is None and provider_state != 'connected':
-                            self._schedule_reconnect('IQ_OPTION_PROVIDER_CALL_FAILED')
+                            self._schedule_reconnect('IQ_OPTION_PROVIDER_CALL_FAILED', force=True)
                 rows = [{"timestamp": c.get("from"), "open": c.get("open"), "high": c.get("max"), "low": c.get("min"), "close": c.get("close"), "volume": c.get("volume", 0)} for c in (raw or [])]
                 response_type = type(raw).__name__ if raw is not None else "NoneType"
                 response_length = len(raw) if hasattr(raw, '__len__') else None
@@ -1281,5 +1387,13 @@ class IQOptionReadonly:
         except Exception as exc: return {'ok': False, 'reason': f'IQ_OPTION_ASSETS_UNAVAILABLE:{type(exc).__name__}:{str(exc)[:120]}', 'read_only': True}
 
 def connection_status():
-    return dict(_state)
+    with _lock:
+        status = dict(_state)
+        status['reconnect_attempts'] = _reconnect_attempts
+        status['reconnect_failures'] = _reconnect_failures
+        status['connect_in_flight'] = _connect_in_flight
+        status['next_reconnect_in_seconds'] = (
+            None if _connect_in_flight or _next_reconnect_at <= time.time()
+            else round(_next_reconnect_at - time.time(), 1))
+        return status
 
