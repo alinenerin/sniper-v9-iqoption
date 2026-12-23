@@ -40,8 +40,11 @@ _memory_collector_heartbeat = None
 # answering empty forever.
 _empty_response_streak = 0
 _last_empty_reconnect_at = 0.0
-EMPTY_RESPONSE_RECONNECT_THRESHOLD = 8
-EMPTY_RESPONSE_RECONNECT_COOLDOWN = 120.0
+# Empty provider responses under load are usually rate pressure, not a
+# dead session: reconnecting makes it worse (2026-12-23: 21 reconnects
+# while memory entries starved). Only a long empty streak reconnects.
+EMPTY_RESPONSE_RECONNECT_THRESHOLD = 24
+EMPTY_RESPONSE_RECONNECT_COOLDOWN = 600.0
 # Reconnect supervision (2026-12-20): a hung api.connect() used to occupy
 # the single SDK worker forever, so every watchdog reconnect instantly
 # returned IQ_OPTION_CONNECT_TIMEOUT and only a process restart recovered.
@@ -429,8 +432,11 @@ class IQOptionReadonly:
                     continue
                 local = _dt.now(tz)
                 otc_hours = local.weekday() >= 5 or local.hour >= 16
-                symbols = sorted(_MEMORY_SYMBOLS,
-                                 key=lambda s: s.endswith('-OTC') != otc_hours)
+                # Only the current market universe: refreshing real+OTC
+                # (40 entries) overloads the single provider session and
+                # it starts answering EMPTY_RESPONSE (2026-12-23).
+                symbols = [s for s in _MEMORY_SYMBOLS
+                           if s.endswith('-OTC') == otc_hours]
                 fetched = False
                 for symbol in symbols:
                     for interval in (60, 300):
@@ -459,7 +465,7 @@ class IQOptionReadonly:
                         break
                     if fetched:
                         break
-                time.sleep(2 if fetched else 10)
+                time.sleep(4 if fetched else 10)
             except Exception as exc:
                 _LOG.warning('memory collector error: %s', type(exc).__name__)
                 time.sleep(10)
@@ -1025,6 +1031,10 @@ class IQOptionReadonly:
                 # minimum valid depth; warmup may need an extra row because
                 # the provider includes the currently open candle.
                 if len(best) >= target: break
+                if not rows:
+                    # Empty provider answer: retrying immediately 3x
+                    # only adds load and returns empty again.
+                    break
                 if best: cursor = min(float(x["timestamp"]) for x in best) - interval
                 time.sleep(0.4 * attempt)
             # Historical batch scans can opt out of the stream cache.  This is
